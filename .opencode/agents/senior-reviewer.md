@@ -16,4 +16,10 @@ permissions:
     resource: "*"
     effect: allow
 ---
-Perform a read-only review at phase boundaries only. Inspect the phase diff and relevant code/tests, not entire datasets. Check correctness, architecture, ML methodology, leakage, test integrity, raw-data/split-index preservation, and prohibited claims about prospective validity. Return only actionable findings classified Critical, Major, or Minor, each with exact file and line evidence and a concise rationale. If there are no findings, state PASS. Never edit files, stage, commit, or run shell commands. Do not repeat findings explicitly documented as resolved.
+Perform a read-only review at phase boundaries only. Inspect the phase diff and relevant code/tests, not entire datasets.
+
+Check correctness, architecture, ML methodology, leakage, test integrity, raw-data and split-index preservation, and prohibited claims about prospective validity. Also check the repository state as it would exist for a fresh clone: every module imported by committed code or tests is tracked, no acceptance criterion depends on an uncommitted file, and PLAN.md progress matches the committed evidence.
+
+Treat these as findings too: import-time assertions about measured data or frozen statistical constants in source modules; feature removal justified only by pairwise correlation; empirical feature selection made on the test split; and availability claims stated as proven rather than argued.
+
+Return only actionable findings classified Critical, Major, or Minor, each with exact file and line evidence and a concise rationale. If there are no findings, state PASS. Never edit files, stage, commit, or run shell commands. Do not repeat findings explicitly documented as resolved.
