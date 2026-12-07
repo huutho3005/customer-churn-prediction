@@ -35,27 +35,28 @@ Admitted features (4)
 1. ``implied_avg_price`` (``float64``) -- ``TotalCharges / max(tenure, 1)``.
    Sources: ``TotalCharges``, ``tenure``.
 
-   *What it actually does (measured).* It converts the cumulative
-   ``TotalCharges`` into a per-month quantity, which drops the correlation with
-   ``tenure`` and ``TotalCharges``: on the **training split only** (4,507 rows,
-   deterministic computation, no ``random_state`` involved) Pearson is **0.264**
-   with ``tenure`` and **0.653** with ``TotalCharges``. It does **not**, however,
-   add an independent price signal: Pearson with ``MonthlyCharges`` is **0.995**
-   (**0.996** excluding the ``tenure == 0`` rows) and the mean absolute deviation
-   from ``MonthlyCharges`` is only about **1.8** (405 of 4,507 rows are exactly
-   equal). ``implied_avg_price`` is therefore a **near-duplicate of
-   ``MonthlyCharges``**, not a new dimension of price.
+   *What it actually does.* It converts the cumulative ``TotalCharges`` into a
+   per-month quantity, which weakens the correlation with ``tenure`` and
+   ``TotalCharges`` (measured Pearson 0.264 and 0.653 on the training split).
+   It does **not** add an independent price signal: it is a **near-duplicate of
+   ``MonthlyCharges``** (measured Pearson 0.995 on the training split, mean
+   absolute deviation about 1.8). The measurements and their provenance live in
+   ``reports/eda.md`` section 7.6 and are re-computed by
+   ``tests/test_features.py``; this module deliberately keeps no statistical
+   constant and asserts nothing about data at import time, because a correlation
+   measured once is evidence, not an invariant.
 
-   *Role and combination rule.* Its legitimate role is to be an *alternative* to
-   raw ``TotalCharges`` -- the same information as a per-month rate instead of a
-   cumulative total -- so it reduces the ``tenure`` vs. ``TotalCharges``
-   collinearity flagged in ``reports/eda.md`` section 6. It **must not** be used
-   together with *both* ``MonthlyCharges`` and ``TotalCharges``; feeding all three
-   into one model re-creates the variance inflation described in section 6 with a
-   different pair. **T2.4 chooses the combination** (e.g. keep
-   ``MonthlyCharges``, replace ``TotalCharges`` with ``implied_avg_price``) and
-   records that decision there; this module only publishes the measurements and
-   the guardrail (see "Redundancy guardrail" below).
+   *Role and feature-selection rule.* Its legitimate role is to be an
+   *alternative* to raw ``TotalCharges`` -- the same information as a per-month
+   rate instead of a cumulative total -- so it addresses the ``tenure`` vs.
+   ``TotalCharges`` collinearity flagged in ``reports/eda.md`` section 6.
+   The near-duplicate with ``MonthlyCharges`` is **flagged, not resolved here**:
+   high pairwise correlation is *not* sufficient grounds to drop a feature
+   automatically, so ``implied_avg_price`` stays admitted. Which billing columns
+   a model actually receives is an empirical decision deferred to **T2.4**, made
+   with training-only cross-validation or validation evidence (e.g. keep
+   ``MonthlyCharges``, replace ``TotalCharges`` with ``implied_avg_price``), and
+   recorded there. The test split is never used for that decision.
 
    *When known:* both inputs sit on the customer record at scoring time; nothing
    about a future or past churn event is read.
@@ -133,28 +134,31 @@ path that produces them.
    validation data, which is a model-selection leakage path. Deferred to T4.3
    evidence.
 
-Redundancy guardrail
---------------------
-The measured correlations of ``implied_avg_price`` on the training split only
-(4,507 rows) pin the claim in code instead of prose:
+Redundancy note (evidence, not enforcement)
+------------------------------------------
+``implied_avg_price`` is a near-duplicate of ``MonthlyCharges``. The evidence is
+recorded where it belongs -- in ``reports/eda.md`` section 7.6 (Pearson 0.264 with
+``tenure``, 0.653 with ``TotalCharges``, 0.995 with ``MonthlyCharges`` on the
+training split only, 4,507 rows) -- and re-computed by
+``tests/test_features.py::test_implied_avg_price_is_near_duplicate_of_monthly_charges``.
 
-==========================  =======
-column                      Pearson
-==========================  =======
-``tenure``                  0.264
-``TotalCharges``            0.653
-``MonthlyCharges``          0.995
-==========================  =======
+This module deliberately enforces none of it:
 
-``MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES`` (0.99) is the documented threshold
-above which the pair counts as a near-duplicate. The measured
-``IMPLIED_PRICE_PEARSON_MONTHLY`` (0.995) is *above* it, and an import-time
-assertion enforces that ordering, so the documentation cannot silently drift away
-from the measurement. Consequences: this feature is a near-duplicate of
-``MonthlyCharges``, **do not combine it without an explicit T2.4 decision**, and
-no model should receive ``MonthlyCharges`` + ``TotalCharges`` +
-``implied_avg_price`` together. Nothing here changes the computation or the
-output columns.
+* no measured correlation is frozen into a source constant, because a statistic
+  is a property of one dataset snapshot and would silently become a false claim
+  if the data or the formula changed;
+* no import-time assertion checks a statistic: importing a module must not fail
+  because of a data measurement, and module-level ``assert`` is also stripped
+  under ``python -O``, so it would be unreliable enforcement anyway;
+* high pairwise correlation is **not** by itself a reason to drop a feature.
+  ``implied_avg_price`` therefore stays admitted.
+
+What remains is a documented **flag** for the next task: when T2.4 assembles the
+model input, it decides which billing columns to keep using training-only
+cross-validation or validation evidence, never the test split, and records the
+choice. Structural invariants (feature partition, unique names, no id/target
+leak) are still asserted at import, because those are properties of the code, not
+of the data.
 
 Guards and leakage notes
 ------------------------
@@ -216,29 +220,6 @@ AUTOPAY_METHODS: frozenset[str] = frozenset(
 #: Risk scale inherited from the source-column audit in ``reports/eda.md`` 7.2.
 RISK_LEVELS: tuple[str, ...] = ("low", "medium", "medium–high")
 
-#: Threshold above which ``implied_avg_price`` counts as a near-duplicate of
-#: ``MonthlyCharges``: this feature duplicates the current-bill column, so do not
-#: combine the two without an explicit T2.4 decision.
-MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES: float = 0.99
-
-#: Measured Pearson of ``implied_avg_price`` vs ``MonthlyCharges`` on the
-#: **training split only** (4,507 rows, from the saved split indices; a
-#: deterministic computation, so ``random_state`` is not involved).
-IMPLIED_PRICE_PEARSON_MONTHLY: float = 0.995
-
-#: Companion measurements (same training-split computation) for the redundancy
-#: discussion in the module docstring and in ``reports/eda.md`` 7.6.
-IMPLIED_PRICE_PEARSON_TENURE: float = 0.264
-IMPLIED_PRICE_PEARSON_TOTAL_CHARGES: float = 0.653
-
-assert IMPLIED_PRICE_PEARSON_MONTHLY >= MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES, (
-    "implied_avg_price is documented as a near-duplicate of MonthlyCharges "
-    f"(measured Pearson {IMPLIED_PRICE_PEARSON_MONTHLY}), which must stay at or "
-    f"above the guardrail {MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES}; if a "
-    "measurement or formula change invalidates that claim, update the docstring "
-    "and the T2.4 combination rule instead of lowering the threshold silently"
-)
-
 
 # --------------------------------------------------------------------------- #
 # Registry
@@ -280,13 +261,14 @@ _ADMITTED_SPECS: tuple[FeatureSpec, ...] = (
             "the value is 0.0 because cleaning rule R2 filled TotalCharges with "
             "0.0; for the 7 training rows with tenure == 0 this is an artefact "
             "of that disclosed domain assumption, not an observed average price. "
-            "Redundancy: on the training split Pearson is 0.264 with tenure and "
-            "0.653 with TotalCharges, but 0.995 with MonthlyCharges (0.996 "
-            "excluding tenure == 0; mean absolute deviation about 1.8), so this "
-            "feature is a near-duplicate of MonthlyCharges and adds no "
-            "independent price signal. It is an alternative to raw TotalCharges "
-            "only: do not combine it with both MonthlyCharges and TotalCharges, "
-            "and let T2.4 record the chosen combination."
+            "Redundancy (measured on the training split only): Pearson is 0.264 "
+            "with tenure and 0.653 with TotalCharges, but 0.995 with "
+            "MonthlyCharges, so this feature is a near-duplicate of "
+            "MonthlyCharges and adds no independent price signal; it is an "
+            "alternative to raw TotalCharges. The high correlation is recorded "
+            "as a flag, not used to drop the feature: T2.4 decides which billing "
+            "columns a model receives from training-only CV or validation "
+            "evidence, never the test split, and records that choice."
         ),
         inherited_risk="medium",
     ),

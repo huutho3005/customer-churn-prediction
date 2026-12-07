@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import pathlib
 import pickle
 
 import numpy as np
@@ -24,10 +25,6 @@ from src.features import (
     AUTOPAY_METHODS,
     EXPECTED_INPUT_COLUMNS,
     FEATURE_NAMES,
-    IMPLIED_PRICE_PEARSON_MONTHLY,
-    IMPLIED_PRICE_PEARSON_TENURE,
-    IMPLIED_PRICE_PEARSON_TOTAL_CHARGES,
-    MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES,
     NEW_CUSTOMER_MAX_TENURE,
     REJECTED_FEATURES,
     RISK_LEVELS,
@@ -40,6 +37,17 @@ from src.split import ID_COLUMN, INDICES_PATH, RAW_PATH, TARGET
 
 RAW_SHA256 = "88be4b93fbe0cc83421af1c503794c97c342eca914c1576db7c276e61d61358a"
 INDICES_SHA256 = "e9f5e59d81d4a6d63b675c12a41b23cf1160e08e71200950b69688212d4261ac"
+
+# Measured on the **training split only** (4,507 rows, deterministic, no
+# ``random_state`` involved). Statistical evidence lives here and in
+# ``reports/eda.md`` 7.6, never as a source constant or an import-time assertion:
+# a correlation is a property of one snapshot, not an invariant of the code.
+PEARSON_MONTHLY_CHARGES = 0.995
+PEARSON_TOTAL_CHARGES = 0.653
+PEARSON_TENURE = 0.264
+#: Documented flag threshold: at or above this, the pair is treated as a
+#: near-duplicate and the column combination becomes an explicit T2.4 decision.
+NEAR_DUPLICATE_PEARSON_THRESHOLD = 0.99
 
 #: A valid, already-cleaned 19-column row; override fields per test.
 BASE_ROW: dict[str, object] = {
@@ -522,6 +530,8 @@ def test_implied_avg_price_is_near_duplicate_of_monthly_charges(train_engineered
     """Measured on the training split only: 0.995 vs MonthlyCharges, 0.653, 0.264.
 
     Training-split-only access means no validation/test row influences the claim.
+    This test, not ``src/features.py``, is where the statistical claim is checked:
+    the module must stay free of frozen correlations and import-time statistics.
     """
     price = train_engineered["implied_avg_price"]
     assert len(train_engineered) == 4507
@@ -530,22 +540,44 @@ def test_implied_avg_price_is_near_duplicate_of_monthly_charges(train_engineered
     pearson_total = float(price.corr(train_engineered["TotalCharges"]))
     pearson_tenure = float(price.corr(train_engineered["tenure"]))
 
-    assert pearson_monthly == pytest.approx(0.995, abs=0.01)
-    assert pearson_total == pytest.approx(0.653, abs=0.01)
-    assert pearson_tenure == pytest.approx(0.264, abs=0.01)
+    assert pearson_monthly == pytest.approx(PEARSON_MONTHLY_CHARGES, abs=0.01)
+    assert pearson_total == pytest.approx(PEARSON_TOTAL_CHARGES, abs=0.01)
+    assert pearson_tenure == pytest.approx(PEARSON_TENURE, abs=0.01)
     assert pearson_monthly > pearson_total > pearson_tenure
 
-    # The documented constants must stay consistent with the measurement.
-    assert pearson_monthly == pytest.approx(IMPLIED_PRICE_PEARSON_MONTHLY, abs=0.01)
-    assert pearson_total == pytest.approx(IMPLIED_PRICE_PEARSON_TOTAL_CHARGES, abs=0.01)
-    assert pearson_tenure == pytest.approx(IMPLIED_PRICE_PEARSON_TENURE, abs=0.01)
-    assert IMPLIED_PRICE_PEARSON_MONTHLY >= MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES
+    # The measured pair is above the documented flag threshold.
+    assert pearson_monthly >= NEAR_DUPLICATE_PEARSON_THRESHOLD
 
     # Excluding the tenure == 0 rows makes the redundancy stronger, not weaker.
     established = train_engineered["tenure"] > 0
     excluded = float(price[established].corr(train_engineered.loc[established, "MonthlyCharges"]))
     assert excluded == pytest.approx(0.996, abs=0.01)
-    assert excluded >= MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES
+    assert excluded >= NEAR_DUPLICATE_PEARSON_THRESHOLD
+
+
+def test_high_correlation_does_not_remove_the_feature():
+    """Correlation is a flag, not a drop rule: the feature stays admitted."""
+    assert "implied_avg_price" in FEATURE_NAMES
+    assert "implied_avg_price" in ADMITTED_FEATURES
+    assert "implied_avg_price" in ALL_FEATURE_COLUMNS
+    assert "implied_avg_price" not in REJECTED_FEATURES
+    argument = ADMITTED_FEATURES["implied_avg_price"].availability_argument
+    assert "not used to drop the feature" in argument
+
+
+def test_module_has_no_import_time_statistical_assertion():
+    """No frozen correlation constants and no data-dependent assert at import."""
+    source = pathlib.Path("src/features.py").read_text(encoding="utf-8")
+    for forbidden in (
+        "IMPLIED_PRICE_PEARSON",
+        "MAX_ALLOWED_PEARSON",
+        "PEARSON_MONTHLY",
+    ):
+        assert forbidden not in source, f"{forbidden} must live in tests, not src"
+    assert not hasattr(features_module, "IMPLIED_PRICE_PEARSON_MONTHLY")
+    assert not hasattr(features_module, "MAX_ALLOWED_PEARSON_WITH_MONTHLY_CHARGES")
+    # Importing the module must not depend on reading or measuring any data.
+    assert not hasattr(features_module, "RAW_PATH")
 
 
 def test_redundancy_documented_in_spec():

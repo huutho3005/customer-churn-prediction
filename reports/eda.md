@@ -331,7 +331,7 @@ admitted in §7.2.
 
 | Admitted feature | Sources | When it is known, relative to the scoring moment | Risk inherited | Why it cannot be a post-churn artefact |
 | --- | --- | --- | --- | --- |
-| `implied_avg_price` = `TotalCharges / max(tenure, 1)` | `TotalCharges`, `tenure` | both values are already on the customer record when the row is scored | medium (`TotalCharges`) | reads no future state; the inherited risk is that a post-cancellation billing snapshot could already reflect the departure. For `tenure == 0` the value is `0.0` by the disclosed R2 fill, so the 7 affected training rows carry an artefact of that assumption, not an observed average price. **Measured on the training split: Pearson 0.264 with `tenure`, 0.653 with `TotalCharges`, 0.995 with `MonthlyCharges`** — it is a near-duplicate of `MonthlyCharges` and **must not** be combined with both `MonthlyCharges` and `TotalCharges`; T2.4 records the chosen combination |
+| `implied_avg_price` = `TotalCharges / max(tenure, 1)` | `TotalCharges`, `tenure` | both values are already on the customer record when the row is scored | medium (`TotalCharges`) | reads no future state; the inherited risk is that a post-cancellation billing snapshot could already reflect the departure. For `tenure == 0` the value is `0.0` by the disclosed R2 fill, so the 7 affected training rows carry an artefact of that assumption, not an observed average price. **Measured on the training split: Pearson 0.264 with `tenure`, 0.653 with `TotalCharges`, 0.995 with `MonthlyCharges`** — it is a near-duplicate of `MonthlyCharges` and adds no independent price signal; it is an *alternative* to raw `TotalCharges`. The high correlation is a **flag, not a drop rule**: the feature stays admitted, and T2.4 decides which billing columns a model receives using training-only CV or validation evidence (never the test split) |
 | `new_customer_flag` = `tenure <= 6` | `tenure` | `tenure` counts elapsed time at the snapshot and is known at scoring by construction | low | the only source is a clock, not a churn outcome; the 6-month cut-off is fixed and never tuned on validation/test |
 | `autopay_flag` = automatic payment method | `PaymentMethod` | standing billing preference recorded on the account before scoring | medium | reads no event; the inherited risk is that `PaymentMethod` may be updated at the moment of cancellation |
 | `addon_count` = number of `"Yes"` add-ons across the six internet add-on columns | `OnlineSecurity`, `OnlineBackup`, `DeviceProtection`, `TechSupport`, `StreamingTV`, `StreamingMovies` | subscriptions observed on the account before scoring | medium–high | **not fully arguable**: add-ons are often dropped *as part of* leaving, so a `0` can be a consequence of churn. Admitted only because the risk is inherited from six already-admitted columns, never because it is proven available |
@@ -339,9 +339,12 @@ admitted in §7.2.
 `"No internet service"` sentinels count as 0 in `addon_count`: the prerequisite service is
 absent, so the add-on was neither adopted nor declined. `"No"` also counts as 0.
 
-Redundancy guardrail: Pearson(`implied_avg_price`, `MonthlyCharges`) = 0.995 on the training
-split, above the documented 0.99 threshold, so the pair is explicitly flagged for a T2.4
-combination decision.
+Redundancy evidence (recorded here, not enforced in code): Pearson(`implied_avg_price`,
+`MonthlyCharges`) = 0.995 on the training split, 0.996 excluding the `tenure == 0` rows,
+mean absolute deviation ≈ 1.8. This is a property of one snapshot, so it lives in this report
+and in `tests/test_features.py`, not as a source constant or an import-time assertion. High
+pairwise correlation alone does not remove a feature; the column combination is an empirical
+choice for T2.4, made on training-only CV or validation evidence and never on the test set.
 
 Rejected by the same argument and therefore absent from the output frame (recorded in
 `REJECTED_FEATURES` in `src/features.py`):
