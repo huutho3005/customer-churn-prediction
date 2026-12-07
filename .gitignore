@@ -27,11 +27,13 @@ data/raw/*
 data/processed/*
 !data/processed/.gitkeep
 
-# Models and reports
+# Models (trained artifacts are regenerated, never committed)
 models/*
 !models/.gitkeep
-reports/*
-!reports/.gitkeep
+
+# Reports: generated figures are ignored, written reports are versioned
+reports/figures/*
+!reports/figures/.gitkeep
 
 # Environment / secrets
 .env

@@ -3,8 +3,8 @@
 **Objectives:** Learn practical ML, build a professional GitHub portfolio, and understand key implementation decisions.
 **Stack:** Python, Pandas, NumPy, Matplotlib, Seaborn, scikit-learn, Jupyter, Joblib; optional Streamlit.
 **Dataset:** Telco Customer Churn.
-**Progress:** 1/25 tasks complete · `[ ]` pending, `[x]` complete.
-**Current phase:** Phase 0 — Project Setup · **Next task:** T0.2.
+**Progress:** 2/25 tasks complete · `[ ]` pending, `[x]` complete.
+**Current phase:** Phase 0 — Project Setup · **Next task:** T0.3.
 
 ## Working rules
 
@@ -17,7 +17,7 @@
 ## Phase 0: Project Setup
 
 - [x] **T0.1 Initialize repository and directory structure** — Owner: **Flash**. Depends: —. **Accept:** required project directories and baseline docs exist; `requirements.txt` lists the stack and matches the installed environment; no secrets staged; git status verified. **Outputs:** `README.md`, `.gitignore`, `requirements.txt`, `data/{raw,processed}/`, `notebooks/`, `src/`, `tests/`, `reports/`, `models/`.
-- [ ] **T0.2 Download and verify dataset** — Owner: **DeepSeek Pro**. Depends: T0.1. **Accept:** source and license recorded; file readable; rows/columns, target labels, and missingness summarized with Python; no full CSV dump. **Outputs:** `data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv`, `reports/data_source.md`.
+- [x] **T0.2 Download and verify dataset** — Owner: **DeepSeek Pro**. Depends: T0.1. **Accept:** source and license recorded (no single authoritative license; IBM Apache 2.0 attribution assumed, raw file not redistributed); file readable; rows/columns, target labels, and missingness summarized with Python; no full CSV dump. **Outputs:** `data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv`, `reports/data_source.md`. **Verified:** 7,043 × 21, `Churn` = No 5,174 / Yes 1,869, no NaN, 11 blank `TotalCharges` deferred to T2.1, no duplicate rows or IDs, raw file git-ignored.
 - [ ] **T0.3 Finalize project plan** — Owner: **Flash**. Depends: T0.1. **Accept:** phases, tasks, dependencies, criteria, outputs, and status tracking recorded. **Output:** `PLAN.md`.
 
 ## Phase 1: Exploratory Data Analysis
