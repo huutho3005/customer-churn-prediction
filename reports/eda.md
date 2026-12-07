@@ -320,6 +320,45 @@ The acceptance criteria of **T2.3** and **T3.1** in `PLAN.md` now require a docu
 availability argument per feature: when the value is known relative to the scoring moment, and
 why it cannot be a post-churn artefact. A feature without that argument is not admitted.
 
+### 7.6 T2.3 feature availability decisions
+
+T2.3 implemented and tested the eight hypotheses of §9 in `src/features.py`; the code-level
+argument for every decision is in that module's docstring and registries. **Four hypotheses were
+admitted and four rejected.** Each admitted feature is a row-wise deterministic function of the
+19 cleaned feature columns, so a derived feature **cannot be more available than its worst
+source column**: it adds no new availability risk, only inherited risk from columns already
+admitted in §7.2.
+
+| Admitted feature | Sources | When it is known, relative to the scoring moment | Risk inherited | Why it cannot be a post-churn artefact |
+| --- | --- | --- | --- | --- |
+| `implied_avg_price` = `TotalCharges / max(tenure, 1)` | `TotalCharges`, `tenure` | both values are already on the customer record when the row is scored | medium (`TotalCharges`) | reads no future state; the inherited risk is that a post-cancellation billing snapshot could already reflect the departure. For `tenure == 0` the value is `0.0` by the disclosed R2 fill, so the 7 affected training rows carry an artefact of that assumption, not an observed average price. **Measured on the training split: Pearson 0.264 with `tenure`, 0.653 with `TotalCharges`, 0.995 with `MonthlyCharges`** — it is a near-duplicate of `MonthlyCharges` and **must not** be combined with both `MonthlyCharges` and `TotalCharges`; T2.4 records the chosen combination |
+| `new_customer_flag` = `tenure <= 6` | `tenure` | `tenure` counts elapsed time at the snapshot and is known at scoring by construction | low | the only source is a clock, not a churn outcome; the 6-month cut-off is fixed and never tuned on validation/test |
+| `autopay_flag` = automatic payment method | `PaymentMethod` | standing billing preference recorded on the account before scoring | medium | reads no event; the inherited risk is that `PaymentMethod` may be updated at the moment of cancellation |
+| `addon_count` = number of `"Yes"` add-ons across the six internet add-on columns | `OnlineSecurity`, `OnlineBackup`, `DeviceProtection`, `TechSupport`, `StreamingTV`, `StreamingMovies` | subscriptions observed on the account before scoring | medium–high | **not fully arguable**: add-ons are often dropped *as part of* leaving, so a `0` can be a consequence of churn. Admitted only because the risk is inherited from six already-admitted columns, never because it is proven available |
+
+`"No internet service"` sentinels count as 0 in `addon_count`: the prerequisite service is
+absent, so the add-on was neither adopted nor declined. `"No"` also counts as 0.
+
+Redundancy guardrail: Pearson(`implied_avg_price`, `MonthlyCharges`) = 0.995 on the training
+split, above the documented 0.99 threshold, so the pair is explicitly flagged for a T2.4
+combination decision.
+
+Rejected by the same argument and therefore absent from the output frame (recorded in
+`REJECTED_FEATURES` in `src/features.py`):
+
+| Rejected feature | Sources | Reason |
+| --- | --- | --- |
+| `price_drift` = `MonthlyCharges - implied_avg_price` | `MonthlyCharges`, `TotalCharges`, `tenure` | at `tenure == 0` it reduces to `MonthlyCharges`; elsewhere the division by `max(tenure, 1)` amplifies noise, so it measures the R2 fill assumption rather than billing behaviour, and is redundant with `MonthlyCharges` + `implied_avg_price` |
+| `contract_risk_ordinal` | `Contract` | imposes an untested linear ordering on a nominal column that is already fully one-hot encoded; a wrong monotone assumption injects bias and removes no information need |
+| `support_bundle_flag` | `OnlineSecurity`, `TechSupport` | strict subset of `addon_count`: no independent information, while duplicating the add-on block's availability risk |
+| `billing_friction_flag` | `PaperlessBilling`, `PaymentMethod` | a hand-picked interaction between two already-admitted columns; choosing the "right" interaction on validation data is a model-selection leakage path. Deferred to T4.3 evidence |
+
+**Caveat (unchanged):** availability here is *argued, never proven*. The dataset is
+cross-sectional and cannot show that any column was recorded before the churn event, so the
+risk column is inherited from §7.2 and no feature in this table is verified. The standing
+classification of §7.4 still applies: retrospective classification on a static snapshot,
+**no prospective/temporal validity claim**.
+
 ---
 
 ## 8. Limitations and data quality
@@ -390,7 +429,8 @@ re-argued in code before the feature is admitted.
 | 8 | Billing friction | `PaperlessBilling`, `PaymentMethod` | billing preferences recorded before scoring | **Medium** (inherits both): two independently unverified columns combined | Conditional — unverified |
 
 Summary: **0 of 8 verified**, 1 low-risk (`#3`, `tenure` only), 5 medium (`#1`, `#2`, `#5`,
-`#6`, `#8`), 2 medium–high (`#4`, `#7`). T2.3 must not present any of them as proven
+`#6`, `#8`), 2 medium–high (`#4`, `#7`). T2.3 admitted 4 of these 8 hypotheses and rejected 4,
+with the per-feature reason recorded in §7.6. T2.3 must not present any of them as proven
 available, and Phase 3 must not describe models using them as forecasting future churn (§7.4).
 
 Deliberately **not** proposed: dropping `gender`, `PhoneService` or `MultipleLines`
