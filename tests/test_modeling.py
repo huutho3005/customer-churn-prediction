@@ -1,10 +1,11 @@
-"""Tests for T3.3 cross-validation and model comparison (``src/modeling.py``).
+"""Tests for T3.3/T3.4 cross-validation and model comparison (``src/modeling.py``).
 
 What is checked
 ---------------
-1. **Tidy schema.** One row per (evaluation, model, metric), the documented
-   column set, a constant ``strategy``/``evaluation`` vocabulary, at least four
-   models, and a deterministic sort.
+1. **Tidy schema.** One row per (evaluation, strategy, model, metric), the
+   documented column set, the documented strategy vocabulary (with the dummy
+   floor emitted only once, under ``unweighted``), at least four models, and a
+   deterministic sort.
 2. **Training-only, genuinely out-of-fold CV.** An AST guard shows no scoring
    function in ``src/modeling.py`` calls a split loader, and a monkeypatch test
    makes every loader raise while ``cross_validate_models`` still runs on an
@@ -22,10 +23,16 @@ What is checked
    ``reports/model_comparison.csv`` regenerates byte-identically.
 6. **Dummy sanity.** The dummy's per-fold PR-AUC equals that fold's prevalence
    and its ROC-AUC is exactly 0.5.
+7. **Imbalance strategies (T3.4).** ``unweighted`` rows match the committed T3.3
+   numbers to six decimals; class weighting changes the estimator but not the
+   preprocessor fingerprint; random oversampling is fold-local and training-only
+   (instrumented resampler), never touches validation rows, and reproduces a
+   manual fold fit; and no strategy improves discrimination beyond the fold
+   spread while the fixed 0.5-threshold metrics move.
 
 Runtime
 -------
-The CV comparison is expensive (five estimators, five folds, whole pipeline
+The CV comparison is expensive (three strategies, five folds, whole pipeline
 refit per fold), so it is computed once in a module-scoped fixture.
 """
 
@@ -50,19 +57,29 @@ import src.preprocessing as preprocessing_module
 import src.split as split_module
 from src.data import fitted_parameters_fingerprint
 from src.modeling import (
+    CLASS_WEIGHT_STRATEGY,
     COMPARISON_COLUMNS,
     CV_EVALUATION,
     CV_FOLDS,
     DECISION_THRESHOLD,
     DEFAULT_REPORT_PATH,
     DEFAULT_STRATEGY,
+    DUMMY_MODEL,
+    EVALUATION_ORDER,
     METRIC_ORDER,
     MODEL_ORDER,
+    OVERSAMPLE_STRATEGY,
+    STRATEGIES,
     THRESHOLDED_METRICS,
+    UNWEIGHTED_STRATEGY,
     VALIDATION_EVALUATION,
+    BalancedSampleWeightClassifier,
+    MinorityOversampler,
     ModelingError,
+    ResampledClassifier,
     build_estimators,
     build_model_comparison,
+    build_strategy_estimators,
     cross_validate_models,
     fold_indices,
     load_validation_frame,
@@ -74,6 +91,7 @@ from src.preprocessing import (
     build_model_pipeline,
     load_clean_train_frame,
     training_features_and_target,
+    transform_pipeline_features,
 )
 from src.split import ID_COLUMN, INDICES_PATH, RAW_PATH, TARGET
 
@@ -140,10 +158,21 @@ def cv_rows(comparison: pd.DataFrame) -> pd.DataFrame:
     return comparison.loc[comparison["evaluation"] == CV_EVALUATION].reset_index(drop=True)
 
 
-def _row(frame: pd.DataFrame, model: str, metric: str) -> pd.Series:
-    """Return the single (model, metric) row of a single-evaluation table."""
-    match = frame.loc[(frame["model"] == model) & (frame["metric"] == metric)]
-    assert len(match) == 1, f"expected one row for {model}/{metric}, got {len(match)}"
+def _row(
+    frame: pd.DataFrame,
+    model: str,
+    metric: str,
+    strategy: str = DEFAULT_STRATEGY,
+) -> pd.Series:
+    """Return the single (strategy, model, metric) row of an evaluation table."""
+    match = frame.loc[
+        (frame["model"] == model)
+        & (frame["metric"] == metric)
+        & (frame["strategy"] == strategy)
+    ]
+    assert len(match) == 1, (
+        f"expected one row for {strategy}/{model}/{metric}, got {len(match)}"
+    )
     return match.iloc[0]
 
 
@@ -194,8 +223,26 @@ def test_module_level_protocol_constants():
     assert THRESHOLDED_METRICS == {"accuracy", "precision", "recall", "f1"}
     assert DECISION_THRESHOLD == 0.5
     assert DEFAULT_STRATEGY == "unweighted"
+    assert UNWEIGHTED_STRATEGY == "unweighted"
+    assert CLASS_WEIGHT_STRATEGY == "class_weight_balanced"
+    assert OVERSAMPLE_STRATEGY == "random_oversample"
+    assert STRATEGIES == (
+        "unweighted",
+        "class_weight_balanced",
+        "random_oversample",
+    )
+    assert STRATEGIES[0] == DEFAULT_STRATEGY, "unweighted must stay first"
+    assert DUMMY_MODEL == MODEL_ORDER[0]
     assert CV_EVALUATION == "cv_train"
     assert VALIDATION_EVALUATION == "validation_single_fold"
+
+
+def _expected_comparison_rows() -> int:
+    """Rows = (model, strategy) pairs x metrics x evaluations, dummy once."""
+    model_strategy_pairs = len(MODEL_ORDER) + (len(MODEL_ORDER) - 1) * (
+        len(STRATEGIES) - 1
+    )
+    return model_strategy_pairs * len(METRIC_ORDER) * len(EVALUATION_ORDER)
 
 
 def test_comparison_has_the_documented_columns(comparison):
@@ -203,7 +250,7 @@ def test_comparison_has_the_documented_columns(comparison):
     assert comparison["model"].isin(MODEL_ORDER).all()
     assert comparison["metric"].isin(METRIC_ORDER).all()
     assert set(comparison["evaluation"]) == {CV_EVALUATION, VALIDATION_EVALUATION}
-    assert set(comparison["strategy"]) == {DEFAULT_STRATEGY}
+    assert set(comparison["strategy"]) == set(STRATEGIES)
     assert comparison["threshold"].eq(DECISION_THRESHOLD).all()
     for column in ("mean", "std", "min", "max"):
         assert np.isfinite(comparison[column]).all(), column
@@ -217,8 +264,17 @@ def test_one_row_per_evaluation_model_metric(comparison):
     keys = ["evaluation", "strategy", "model", "metric"]
     assert not comparison.duplicated(subset=keys).any(), "a (eval, model, metric) is repeated"
 
-    expected = len(MODEL_ORDER) * len(METRIC_ORDER) * 2
-    assert len(comparison) == expected
+    assert len(comparison) == _expected_comparison_rows()
+
+    # Every real model runs under every strategy; the dummy floor runs once.
+    for strategy in STRATEGIES:
+        block = comparison.loc[comparison["strategy"] == strategy]
+        expected_models = (
+            set(MODEL_ORDER)
+            if strategy == UNWEIGHTED_STRATEGY
+            else set(MODEL_ORDER) - {DUMMY_MODEL}
+        )
+        assert set(block["model"]) == expected_models, strategy
 
     counts = comparison.groupby("evaluation", observed=True)["model"].nunique()
     assert counts.to_dict() == {
@@ -230,34 +286,31 @@ def test_one_row_per_evaluation_model_metric(comparison):
 
 
 def test_sort_is_deterministic_and_independent_of_row_order(comparison):
-    expected = (
-        comparison.sort_values(
-            ["evaluation", "strategy", "model", "metric"],
-            key=lambda column: (
-                column.map(
-                    {name: rank for rank, name in enumerate(
-                        (CV_EVALUATION, VALIDATION_EVALUATION)
-                    )}
-                )
-                if column.name == "evaluation"
-                else column.map(
-                    {name: rank for rank, name in enumerate(MODEL_ORDER)}
-                )
-                if column.name == "model"
-                else column.map(
-                    {name: rank for rank, name in enumerate(METRIC_ORDER)}
-                )
-                if column.name == "metric"
-                else column
-            ),
-            kind="stable",
-        )
-        .reset_index(drop=True)
+    key = ["evaluation", "strategy", "model", "metric"]
+    ranks = {
+        "evaluation": {
+            name: rank
+            for rank, name in enumerate((CV_EVALUATION, VALIDATION_EVALUATION))
+        },
+        "strategy": {name: rank for rank, name in enumerate(STRATEGIES)},
+        "model": {name: rank for rank, name in enumerate(MODEL_ORDER)},
+        "metric": {name: rank for rank, name in enumerate(METRIC_ORDER)},
+    }
+    sortable = pd.DataFrame(
+        {
+            column: comparison[column].map(ranks[column]).astype("int64")
+            for column in key
+        }
     )
-    pd.testing.assert_frame_equal(
-        comparison[["evaluation", "strategy", "model", "metric"]],
-        expected[["evaluation", "strategy", "model", "metric"]],
-    )
+    expected_positions = sortable.sort_values(key, kind="stable").index
+    expected = comparison.loc[expected_positions].reset_index(drop=True)
+    pd.testing.assert_frame_equal(comparison, expected)
+
+    # Within one evaluation the strategy order is the documented STRATEGIES order,
+    # so the unweighted T3.3 rows stay first and the report is append-only.
+    for evaluation in (CV_EVALUATION, VALIDATION_EVALUATION):
+        block = comparison.loc[comparison["evaluation"] == evaluation, "strategy"]
+        assert list(dict.fromkeys(block)) == list(STRATEGIES)
     # Within one evaluation the model order is the documented MODEL_ORDER.
     for evaluation in (CV_EVALUATION, VALIDATION_EVALUATION):
         block = comparison.loc[comparison["evaluation"] == evaluation, "model"]
@@ -273,10 +326,20 @@ def test_every_model_has_both_evaluations(comparison):
     ) == set(MODEL_ORDER)
 
 
-def test_cv_rows_report_five_folds_and_validation_reports_one(cv_rows, comparison):
+def test_cv_rows_report_five_folds_and_validation_reports_one(
+    train_frame, cv_rows, comparison
+):
     assert cv_rows["n_folds"].eq(CV_FOLDS).all()
+    # ``n_train_rows`` keeps its T3.3 meaning for every strategy: the original
+    # training row count, never the resampled fit size.
     assert cv_rows["n_train_rows"].eq(TRAIN_ROWS).all()
     assert cv_rows["n_eval_rows"].eq(TRAIN_ROWS).all(), "out-of-fold rows must cover train"
+
+    _, target = training_features_and_target(train_frame)
+    majority = int(np.bincount(target.to_numpy().astype("int64")).max())
+    assert 2 * majority not in set(cv_rows["n_train_rows"]), (
+        "an oversampled fit size leaked into n_train_rows"
+    )
 
     validation = comparison.loc[comparison["evaluation"] == VALIDATION_EVALUATION]
     assert validation["n_folds"].eq(1).all()
@@ -319,6 +382,17 @@ def test_unknown_estimator_names_are_rejected(train_frame):
         cross_validate_models(train_frame, cv=1)
     with pytest.raises(ModelingError, match="must be an integer"):
         cross_validate_models(train_frame, cv=2.5)
+    # Strategy selection is validated too, before any data is touched.
+    with pytest.raises(ModelingError, match="unknown strategies"):
+        cross_validate_models(train_frame, strategies=("smote",))
+    with pytest.raises(ModelingError, match="must not be empty"):
+        cross_validate_models(train_frame, strategies=())
+    with pytest.raises(ModelingError, match="repeats a strategy"):
+        cross_validate_models(
+            train_frame, strategies=(DEFAULT_STRATEGY, DEFAULT_STRATEGY)
+        )
+    with pytest.raises(ModelingError, match="unknown strategy"):
+        build_strategy_estimators("smote")
 
 
 # --------------------------------------------------------------------------- #
@@ -399,6 +473,24 @@ def frozen_loader_test_frame(train_frame) -> pd.DataFrame:
     return sample
 
 
+@pytest.fixture(scope="module")
+def imbalanced_test_frame(train_frame) -> pd.DataFrame:
+    """Small, deliberately imbalanced training slice (150 negatives / 60 positives).
+
+    ``frozen_loader_test_frame`` samples the same count per class, so every
+    stratified fold of it is already balanced and oversampling would be a no-op.
+    This fixture exists so the resampler actually has to duplicate minority rows.
+    """
+    negatives = train_frame.loc[train_frame[TARGET] == 0].sample(n=150, random_state=42)
+    positives = train_frame.loc[train_frame[TARGET] == 1].sample(n=60, random_state=42)
+    sample = (
+        pd.concat([negatives, positives]).sort_index().reset_index(drop=True)
+    )
+    assert set(sample[TARGET].unique()) == {0, 1}
+    assert sample[TARGET].sum() == 60
+    return sample
+
+
 def test_cv_runs_when_every_split_loader_raises(monkeypatch, frozen_loader_test_frame):
     """If a split loader were reachable, this call would fail. It must not."""
     def boom(*args, **kwargs):
@@ -414,7 +506,8 @@ def test_cv_runs_when_every_split_loader_raises(monkeypatch, frozen_loader_test_
         "logistic_regression": build_estimators()["logistic_regression"],
     }
     frame = cross_validate_models(
-        frozen_loader_test_frame, cv=2, estimators=estimators
+        frozen_loader_test_frame, cv=2, estimators=estimators,
+        strategies=(DEFAULT_STRATEGY,),
     )
     assert len(frame) == len(estimators) * len(METRIC_ORDER)
     assert frame["n_train_rows"].eq(len(frozen_loader_test_frame)).all()
@@ -429,6 +522,7 @@ def test_cross_validate_models_does_not_mutate_the_training_frame(
         frozen_loader_test_frame,
         cv=2,
         estimators={"dummy_prior": build_estimators()["dummy_prior"]},
+        strategies=(DEFAULT_STRATEGY,),
     )
     pd.testing.assert_frame_equal(frozen_loader_test_frame, before)
 
@@ -822,6 +916,13 @@ def test_two_calls_give_identical_frames(frozen_loader_test_frame):
     first = cross_validate_models(frozen_loader_test_frame, cv=2, estimators=predictors)
     second = cross_validate_models(frozen_loader_test_frame, cv=2, estimators=predictors)
     pd.testing.assert_frame_equal(first, second, check_exact=True)
+    assert set(first["strategy"]) == set(STRATEGIES)
+    # The dummy floor is emitted once, under unweighted, even when every
+    # strategy is requested.
+    dummy_strategies = set(
+        first.loc[first["model"] == DUMMY_MODEL, "strategy"]
+    )
+    assert dummy_strategies == {UNWEIGHTED_STRATEGY}
 
 
 def test_comparison_is_reproducible_from_the_same_frames(
@@ -837,7 +938,9 @@ def test_comparison_is_reproducible_from_the_same_frames(
     first = cross_validate_models(train_frame, cv=CV_FOLDS, estimators=logistic)
     second = cross_validate_models(train_frame, cv=CV_FOLDS, estimators=logistic)
     pd.testing.assert_frame_equal(first, second, check_exact=True)
-    rows = first.loc[first["metric"] == "roc_auc"].iloc[0]
+    rows = first.loc[
+        (first["metric"] == "roc_auc") & (first["strategy"] == UNWEIGHTED_STRATEGY)
+    ].iloc[0]
     expected = _row(cv_rows, "logistic_regression", "roc_auc")
     np.testing.assert_allclose(
         np.asarray(rows["fold_scores"], dtype="float64"),
@@ -920,13 +1023,27 @@ def test_dummy_roc_auc_is_exactly_one_half(cv_rows):
     assert reported["min"] == reported["max"] == 0.5
 
 
+def test_dummy_floor_is_emitted_once_not_per_strategy(comparison):
+    """The dummy is a reference floor, not a model to re-weight or re-sample."""
+    dummy = comparison.loc[comparison["model"] == DUMMY_MODEL]
+    assert set(dummy["strategy"]) == {UNWEIGHTED_STRATEGY}
+    assert len(dummy) == len(METRIC_ORDER) * len(EVALUATION_ORDER)
+    for evaluation in (CV_EVALUATION, VALIDATION_EVALUATION):
+        block = dummy.loc[dummy["evaluation"] == evaluation]
+        assert len(block) == len(METRIC_ORDER)
+        assert set(block["metric"]) == set(METRIC_ORDER)
+
+
 def test_every_real_model_beats_the_dummy_on_pr_auc(cv_rows):
-    floor = _row(cv_rows, "dummy_prior", "pr_auc")["mean"]
-    for model in MODEL_ORDER[1:]:
-        mean = _row(cv_rows, model, "pr_auc")["mean"]
-        assert mean > floor, f"{model} does not beat the dummy PR-AUC floor {floor:.6f}"
-    for model in MODEL_ORDER[1:]:
-        assert _row(cv_rows, model, "roc_auc")["mean"] > 0.5
+    floor = _row(cv_rows, DUMMY_MODEL, "pr_auc")["mean"]
+    for strategy in STRATEGIES:
+        for model in MODEL_ORDER[1:]:
+            mean = _row(cv_rows, model, "pr_auc", strategy)["mean"]
+            assert mean > floor, (
+                f"{model} ({strategy}) does not beat the dummy PR-AUC floor {floor:.6f}"
+            )
+        for model in MODEL_ORDER[1:]:
+            assert _row(cv_rows, model, "roc_auc", strategy)["mean"] > 0.5
 
 
 # --------------------------------------------------------------------------- #
@@ -983,3 +1100,353 @@ def test_import_time_assertions_are_structural_only():
 def test_raw_data_and_split_indices_unchanged():
     assert hashlib.sha256(RAW_PATH.read_bytes()).hexdigest() == RAW_SHA256
     assert hashlib.sha256(INDICES_PATH.read_bytes()).hexdigest() == INDICES_SHA256
+
+
+# --------------------------------------------------------------------------- #
+# 9. Imbalance strategies (T3.4)
+# --------------------------------------------------------------------------- #
+
+#: The committed T3.3 means, copied from ``reports/model_comparison.csv`` as
+#: evidence. They live in the test suite (never in ``src``) so a silent change to
+#: an unweighted row fails loudly.
+T33_UNWEIGHTED_MEANS = {
+    (CV_EVALUATION, "logistic_regression", "roc_auc"): 0.847330,
+    (CV_EVALUATION, "logistic_regression", "pr_auc"): 0.661088,
+    (CV_EVALUATION, "gradient_boosting", "roc_auc"): 0.842236,
+    (CV_EVALUATION, "gradient_boosting", "pr_auc"): 0.662451,
+    (VALIDATION_EVALUATION, "logistic_regression", "roc_auc"): 0.851865,
+    (VALIDATION_EVALUATION, "logistic_regression", "pr_auc"): 0.674039,
+    (VALIDATION_EVALUATION, "gradient_boosting", "roc_auc"): 0.849975,
+    (VALIDATION_EVALUATION, "gradient_boosting", "pr_auc"): 0.665445,
+}
+
+
+def test_unweighted_rows_are_unchanged_from_t33(comparison):
+    """The T3.4 report extends T3.3: the unweighted rows must not move."""
+    unweighted = comparison.loc[comparison["strategy"] == UNWEIGHTED_STRATEGY]
+    assert len(unweighted) == (
+        len(MODEL_ORDER) * len(METRIC_ORDER) * len(EVALUATION_ORDER)
+    )
+    for (evaluation, model, metric), expected in T33_UNWEIGHTED_MEANS.items():
+        block = unweighted.loc[unweighted["evaluation"] == evaluation]
+        row = _row(block, model, metric, UNWEIGHTED_STRATEGY)
+        assert round(float(row["mean"]), 6) == expected, (
+            f"T3.3 {model}/{metric} changed: {row['mean']!r} != {expected}"
+        )
+
+
+def test_build_strategy_estimators_cover_the_documented_models():
+    unweighted = build_strategy_estimators(UNWEIGHTED_STRATEGY)
+    assert list(unweighted) == list(MODEL_ORDER)
+    for name, estimator in build_estimators().items():
+        assert unweighted[name].get_params() == estimator.get_params()
+
+    real_models = [name for name in MODEL_ORDER if name != DUMMY_MODEL]
+    balanced = build_strategy_estimators(CLASS_WEIGHT_STRATEGY)
+    assert list(balanced) == real_models
+    for name in ("logistic_regression", "random_forest", "extra_trees"):
+        assert balanced[name].get_params()["class_weight"] == "balanced"
+    # scikit-learn 1.9's GradientBoostingClassifier has no class_weight, so the
+    # identical balanced arithmetic goes through sample_weight.
+    assert isinstance(balanced["gradient_boosting"], BalancedSampleWeightClassifier)
+    assert "class_weight" not in balanced["gradient_boosting"].estimator.get_params()
+
+    oversampled = build_strategy_estimators(OVERSAMPLE_STRATEGY)
+    assert list(oversampled) == real_models
+    for estimator in oversampled.values():
+        assert isinstance(estimator, ResampledClassifier)
+        assert isinstance(estimator.resampler, MinorityOversampler)
+        assert estimator.resampler.random_state == 42
+        assert not hasattr(estimator, "classes_"), "a strategy estimator came back fitted"
+
+    # Fresh objects on every call: no fitted state can be shared.
+    again = build_strategy_estimators(OVERSAMPLE_STRATEGY)
+    for name in real_models:
+        assert oversampled[name] is not again[name]
+
+
+def test_class_weighting_changes_the_estimator_not_the_transformation(train_frame):
+    features, target = training_features_and_target(train_frame)
+    unweighted_estimator = build_estimators()["logistic_regression"]
+    weighted_estimator = build_strategy_estimators(CLASS_WEIGHT_STRATEGY)[
+        "logistic_regression"
+    ]
+    assert weighted_estimator.class_weight == "balanced"
+
+    unweighted = build_model_pipeline(unweighted_estimator).fit(features, target)
+    weighted = build_model_pipeline(weighted_estimator).fit(features, target)
+
+    assert fitted_parameters_fingerprint(
+        weighted.named_steps["preprocessor"]
+    ) == fitted_parameters_fingerprint(unweighted.named_steps["preprocessor"]), (
+        "class weights must not move the fitted transformation"
+    )
+    np.testing.assert_array_equal(
+        transform_pipeline_features(weighted, features),
+        transform_pipeline_features(unweighted, features),
+    )
+    # The weights reached the estimator itself: the coefficients moved.
+    assert not np.allclose(
+        weighted.named_steps["model"].coef_,
+        unweighted.named_steps["model"].coef_,
+    )
+
+
+def test_gradient_boosting_gets_the_balanced_sample_weight(train_frame):
+    features, target = training_features_and_target(train_frame)
+    wrapper = build_strategy_estimators(CLASS_WEIGHT_STRATEGY)["gradient_boosting"]
+    pipeline = build_model_pipeline(wrapper).fit(features, target)
+    fitted = pipeline.named_steps["model"]
+
+    counts = np.bincount(target.to_numpy().astype("int64"))
+    expected = len(target) / (len(counts) * counts.astype("float64"))
+    assert set(fitted.class_weight_) == set(range(len(counts)))
+    for label, weight in fitted.class_weight_.items():
+        assert weight == pytest.approx(float(expected[label]), rel=0.0, abs=1e-12)
+    assert fitted.classes_.tolist() == [0, 1]
+
+
+def test_minority_oversampler_is_one_to_one_and_deterministic():
+    X = np.arange(10, dtype="float64").reshape(-1, 1)
+    y = np.asarray([0] * 7 + [1] * 3)
+    resampler = MinorityOversampler(random_state=42)
+    X_resampled, y_resampled = resampler.fit_resample(X, y)
+
+    assert resampler.n_fit_rows_ == 10
+    assert resampler.n_resampled_rows_ == 14, "the target ratio is 1:1"
+    labels = np.asarray(y_resampled, dtype="int64")
+    assert np.bincount(labels).tolist() == [7, 7]
+    # Original rows are kept in order; only minority rows are duplicated.
+    np.testing.assert_array_equal(X_resampled[:10], X)
+    np.testing.assert_array_equal(labels[:10], y)
+    assert np.all(labels[10:] == 1)
+
+    again_X, again_y = MinorityOversampler(random_state=42).fit_resample(X, y)
+    np.testing.assert_array_equal(X_resampled, again_X)
+    np.testing.assert_array_equal(np.asarray(again_y), labels)
+
+
+def test_minority_oversampler_is_a_noop_on_a_balanced_frame():
+    X = np.arange(6, dtype="float64").reshape(-1, 1)
+    y = np.asarray([0, 1, 0, 1, 0, 1])
+    X_out, y_out = MinorityOversampler(random_state=42).fit_resample(X, y)
+    assert X_out is X and y_out is y, "a balanced frame must not be resampled"
+
+
+def test_minority_oversampler_rejects_a_single_class():
+    with pytest.raises(ModelingError, match="exactly two classes"):
+        MinorityOversampler(random_state=42).fit(
+            np.zeros((5, 1)), np.zeros(5, dtype="int64")
+        )
+
+
+class _RecordingOversampler(MinorityOversampler):
+    """Test double that records ``(rows in, rows out)`` of every resample call."""
+
+    instances: list["_RecordingOversampler"] = []
+
+    def __init__(self, random_state: int = 42) -> None:
+        super().__init__(random_state=random_state)
+        self.calls: list[tuple[int, int]] = []
+        type(self).instances.append(self)
+
+    @classmethod
+    def all_calls(cls) -> list[tuple[int, int]]:
+        return [call for instance in cls.instances for call in instance.calls]
+
+    def fit_resample(self, X, y):
+        rows_in = int(np.asarray(y).ravel().shape[0])
+        X_resampled, y_resampled = super().fit_resample(X, y)
+        rows_out = int(np.asarray(y_resampled).ravel().shape[0])
+        self.calls.append((rows_in, rows_out))
+        return X_resampled, y_resampled
+
+
+def test_oversampling_is_fold_local_and_training_only(
+    monkeypatch, imbalanced_test_frame
+):
+    """Each fold's resampler sees exactly that fold's training rows."""
+    _RecordingOversampler.instances = []
+    monkeypatch.setattr(modeling_module, "MinorityOversampler", _RecordingOversampler)
+
+    frame = cross_validate_models(
+        imbalanced_test_frame,
+        cv=2,
+        estimators={
+            "logistic_regression": build_estimators()["logistic_regression"]
+        },
+        strategies=(OVERSAMPLE_STRATEGY,),
+    )
+
+    features, target = training_features_and_target(imbalanced_test_frame)
+    folds = fold_indices(target, cv=2)
+    calls = _RecordingOversampler.all_calls()
+    expected_fit_rows = sorted(len(fit) for fit, _ in folds)
+    assert len(calls) == len(folds), "one resample per fold, no pooled resample"
+    assert sorted(rows_in for rows_in, _ in calls) == expected_fit_rows
+    assert all(rows_in < len(features) for rows_in, _ in calls), (
+        "the resampler saw the pooled training frame; resampling is not fold-local"
+    )
+    for rows_in, rows_out in calls:
+        assert rows_out > rows_in, "the imbalanced fixture must force a real oversample"
+    assert set(frame["strategy"]) == {OVERSAMPLE_STRATEGY}
+    assert set(frame["model"]) == {"logistic_regression"}
+
+
+def test_validation_scoring_never_resamples(train_frame, validation_frame, comparison):
+    """A fitted resampled pipeline only transforms validation rows."""
+    assert not set(train_frame["customerID"]) & set(validation_frame["customerID"]), (
+        "train and validation rows must stay customer-disjoint"
+    )
+    resampler = _RecordingOversampler(random_state=42)
+    pipeline = build_model_pipeline(
+        ResampledClassifier(
+            estimator=LogisticRegression(max_iter=1000, random_state=42),
+            resampler=resampler,
+        )
+    )
+    features, target = training_features_and_target(train_frame)
+    pipeline.fit(features, target)
+
+    counts = np.bincount(target.to_numpy().astype("int64"))
+    assert resampler.calls == [(TRAIN_ROWS, 2 * int(counts.max()))]
+
+    before = list(resampler.calls)
+    validation_features, validation_target = training_features_and_target(
+        validation_frame
+    )
+    probabilities = pipeline.predict_proba(validation_features)[:, 1]
+    assert resampler.calls == before, "scoring the validation rows resampled them"
+    assert probabilities.shape == (VALIDATION_ROWS,)
+    np.testing.assert_array_equal(
+        probabilities, pipeline.predict_proba(validation_features)[:, 1]
+    )
+
+    # This manual fit is exactly the reported random_oversample validation row.
+    manual = score_probabilities(validation_target, probabilities)
+    validation = comparison.loc[comparison["evaluation"] == VALIDATION_EVALUATION]
+    for metric in METRIC_ORDER:
+        assert _row(
+            validation, "logistic_regression", metric, OVERSAMPLE_STRATEGY
+        )["mean"] == pytest.approx(manual[metric], abs=1e-12)
+
+
+def test_oversample_cv_scores_reproduce_a_manual_fold_fit(train_frame, cv_rows):
+    features, target = training_features_and_target(train_frame)
+    folds = fold_indices(target, cv=CV_FOLDS)
+    fit_positions, held_out_positions = folds[0]
+
+    pipeline = build_model_pipeline(
+        ResampledClassifier(
+            estimator=build_estimators()["logistic_regression"],
+            resampler=MinorityOversampler(random_state=42),
+        )
+    )
+    pipeline.fit(features.iloc[fit_positions], target.iloc[fit_positions])
+    probabilities = pipeline.predict_proba(features.iloc[held_out_positions])[:, 1]
+    manual = score_probabilities(target.iloc[held_out_positions], probabilities)
+
+    for metric in METRIC_ORDER:
+        reported = _row(
+            cv_rows, "logistic_regression", metric, OVERSAMPLE_STRATEGY
+        )["fold_scores"][0]
+        assert reported == pytest.approx(manual[metric], abs=0.0)
+
+
+def test_strategy_selection_keeps_the_documented_order(frozen_loader_test_frame):
+    frame = cross_validate_models(
+        frozen_loader_test_frame,
+        cv=2,
+        estimators={
+            "logistic_regression": build_estimators()["logistic_regression"]
+        },
+        strategies=(OVERSAMPLE_STRATEGY, DEFAULT_STRATEGY),
+    )
+    block = frame.loc[frame["evaluation"] == CV_EVALUATION, "strategy"]
+    assert list(dict.fromkeys(block)) == [UNWEIGHTED_STRATEGY, OVERSAMPLE_STRATEGY]
+
+
+def test_resampling_is_only_constructed_inside_the_strategy_factory():
+    """AST guard: no resampler at import time, none in the CV loop."""
+    tree = _module_source_tree()
+    constructors = {"MinorityOversampler", "ResampledClassifier"}
+    allowed = {"build_strategy_estimators", "_apply_strategy"}
+
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            calls = _called_function_names(node)
+            if calls & constructors:
+                assert node.name in allowed, (
+                    f"{node.name} constructs a resampler outside the strategy factory"
+                )
+        elif isinstance(node, ast.ClassDef):
+            # A wrapper's own ``fit`` may build its default resampler; the guard
+            # is about import time and the CV loop, not the class body.
+            continue
+        else:
+            assert not (_called_function_names(node) & constructors), (
+                "no resampler may be constructed at import time"
+            )
+
+    cv_node = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "cross_validate_models"
+    )
+    forbidden = {"resample", "fit_resample", "MinorityOversampler", "ResampledClassifier"}
+    assert not (_called_function_names(cv_node) & forbidden), (
+        "cross_validate_models must not resample the pooled frame itself; the "
+        "resampler belongs to the pipeline that is refit inside each fold"
+    )
+
+
+def test_imbalance_handling_moves_the_operating_point_not_the_ranking(comparison):
+    """Weighting/resampling raise recall at 0.5; discrimination stays put."""
+    cv = comparison.loc[comparison["evaluation"] == CV_EVALUATION]
+    validation = comparison.loc[comparison["evaluation"] == VALIDATION_EVALUATION]
+
+    for model in ("logistic_regression", "gradient_boosting"):
+        base_validation = {
+            metric: float(_row(validation, model, metric)["mean"])
+            for metric in METRIC_ORDER
+        }
+        base_cv = {
+            metric: float(_row(cv, model, metric)["mean"]) for metric in METRIC_ORDER
+        }
+        for strategy in (CLASS_WEIGHT_STRATEGY, OVERSAMPLE_STRATEGY):
+            tuned_validation = {
+                metric: float(_row(validation, model, metric, strategy)["mean"])
+                for metric in METRIC_ORDER
+            }
+            tuned_cv = {
+                metric: float(_row(cv, model, metric, strategy)["mean"])
+                for metric in METRIC_ORDER
+            }
+            # The fixed 0.5 cut moves: more positives are predicted, so recall
+            # rises and precision falls -- on validation and in 5-fold CV.
+            assert tuned_validation["recall"] > base_validation["recall"], (
+                model,
+                strategy,
+                "validation recall",
+            )
+            assert tuned_validation["precision"] < base_validation["precision"], (
+                model,
+                strategy,
+                "validation precision",
+            )
+            assert tuned_cv["recall"] > base_cv["recall"], (model, strategy, "cv recall")
+            assert tuned_cv["precision"] < base_cv["precision"], (
+                model,
+                strategy,
+                "cv precision",
+            )
+
+            # The threshold-free AUCs stay within two fold standard deviations:
+            # the imbalance handling did not measurably improve discrimination.
+            for metric in ("roc_auc", "pr_auc"):
+                spread = float(_row(cv, model, metric)["std"])
+                delta = abs(tuned_validation[metric] - base_validation[metric])
+                assert delta <= 2.0 * spread + 1e-12, (
+                    f"{model}/{strategy}/{metric} moved {delta:.6f}, more than two "
+                    f"fold standard deviations ({2.0 * spread:.6f})"
+                )

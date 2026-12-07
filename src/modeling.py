@@ -1,4 +1,4 @@
-"""Cross-validation and model comparison (T3.3).
+"""Cross-validation and model comparison (T3.3, extended by T3.4).
 
 Purpose
 -------
@@ -56,6 +56,51 @@ Protocol
   scoring call, and no validation row can enter a fit because the two frames are
   required to be customer-disjoint.
 
+Imbalance strategies (T3.4)
+---------------------------
+Every model is run under three pre-specified strategies, recorded in the
+``strategy`` column in the documented :data:`STRATEGIES` order:
+
+* ``unweighted`` -- the T3.3 specification, unchanged. It is the reference and
+  its rows are identical to the T3.3 report (same values, same relative order).
+* ``class_weight_balanced`` -- the balanced class re-weighting used by
+  ``class_weight="balanced"`` on the three estimators that expose it (logistic
+  regression, random forest, extra trees). scikit-learn weights each training row
+  by ``n_samples / (n_classes * bincount(y))``, so a minority row costs more in
+  the loss. ``GradientBoostingClassifier`` has **no** ``class_weight`` parameter
+  in scikit-learn 1.9, so the same balanced re-weighting is applied through its
+  ``sample_weight`` argument by :class:`BalancedSampleWeightClassifier`; that is
+  the identical arithmetic, not a second strategy. Nothing is resampled and the
+  preprocessor is untouched: the rows and the fitted transformation are the same
+  as ``unweighted``; only the estimator's objective changes.
+* ``random_oversample`` -- random oversampling of the minority class to a 1:1
+  ratio, implemented by :class:`MinorityOversampler` and wrapped around the
+  estimator by :class:`ResampledClassifier`. The wrapper is the *model step* of
+  the canonical pipeline, so it is refit inside every fold and sees only that
+  fold's **training** rows (never a held-out row, never a validation row).
+  Duplicates are drawn with replacement from the minority rows only
+  (``random_state=42``) and the fitted matrix has ``2 * n_majority`` rows. An
+  already-balanced fold is a documented no-op. Resampling *after* the
+  preprocessor is deliberate: the scaler/encoder are fitted on the original rows
+  only, so the imbalance strategy cannot move the transformation and the
+  comparison isolates the estimator's objective.
+
+The dummy floor is **not** re-weighted or re-sampled. ``DummyClassifier``
+predicts the training prior and has no ``class_weight``; inventing a weighted
+dummy would fabricate a baseline that is no longer a prior predictor. Its rows
+are therefore emitted once, under ``unweighted``, and not duplicated per
+strategy.
+
+Probability-scale caveat
+~~~~~~~~~~~~~~~~~~~~~~~~
+Both weighting and resampling change the *probability scale*: a balanced
+objective pushes predicted probabilities up, so a fixed 0.5 cut moves with it.
+ROC-AUC and PR-AUC are threshold-free and remain comparable across strategies.
+Accuracy, precision, recall and F1 are still computed at the inherited, untuned
+:data:`DECISION_THRESHOLD` (0.5) and are reported as a description of that
+operating point, not as a target. No strategy is tuned, no threshold is moved
+and no winner is declared; T4.2 owns the threshold decision.
+
 Data access
 -----------
 Every function that computes a score takes an explicit frame. Only
@@ -88,11 +133,12 @@ are structural (partition, order, uniqueness). Measured values live in
 from __future__ import annotations
 
 import hashlib
+import inspect
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import (
     ExtraTreesClassifier,
@@ -165,9 +211,28 @@ CV_FOLDS: int = 5
 #: metrics are comparable.
 DECISION_THRESHOLD: float = 0.5
 
-#: Imbalance strategy label. Only the unweighted strategy exists in T3.3; T3.4
-#: appends its strategies to the same column so the table stays append-only.
-DEFAULT_STRATEGY: str = "unweighted"
+#: Imbalance strategies, in the documented table order. ``unweighted`` is the
+#: T3.3 reference and must stay first: the T3.4 report is an append-only
+#: extension of the T3.3 table. T3.4 adds one weighting strategy and one
+#: resampling strategy, so at least two alternatives are compared against the
+#: unweighted baseline.
+UNWEIGHTED_STRATEGY: str = "unweighted"
+CLASS_WEIGHT_STRATEGY: str = "class_weight_balanced"
+OVERSAMPLE_STRATEGY: str = "random_oversample"
+
+STRATEGIES: tuple[str, ...] = (
+    UNWEIGHTED_STRATEGY,
+    CLASS_WEIGHT_STRATEGY,
+    OVERSAMPLE_STRATEGY,
+)
+
+#: Default strategy label. Kept as a named constant because T3.3 tests and
+#: callers already import it.
+DEFAULT_STRATEGY: str = UNWEIGHTED_STRATEGY
+
+#: The reference-floor model. It is emitted only under ``unweighted``: a prior
+#: predictor has no ``class_weight`` and no meaningful resampled variant.
+DUMMY_MODEL: str = "dummy_prior"
 
 #: Evaluation kinds. ``cv_train`` is 5-fold CV on training rows,
 #: ``validation_single_fold`` is one fit on training rows scored on validation.
@@ -208,13 +273,23 @@ _DECIMALS = {
 
 assert len(MODEL_ORDER) == len(set(MODEL_ORDER)), "MODEL_ORDER repeats a model"
 assert len(MODEL_ORDER) >= 4, "the comparison needs at least four models"
-assert MODEL_ORDER[0] == "dummy_prior", "the dummy baseline must be listed first"
+assert MODEL_ORDER[0] == DUMMY_MODEL, "the dummy baseline must be listed first"
 assert len(METRIC_ORDER) == len(set(METRIC_ORDER)), "METRIC_ORDER repeats a metric"
 assert THRESHOLDED_METRICS < set(METRIC_ORDER), "a thresholded metric is not in METRIC_ORDER"
 assert set(METRIC_ORDER) - THRESHOLDED_METRICS == {"roc_auc", "pr_auc"}
 assert CV_FOLDS >= 2, "CV_FOLDS must allow at least two folds"
 assert set(EVALUATION_ORDER) == {CV_EVALUATION, VALIDATION_EVALUATION}
 assert len(EVALUATION_ORDER) == len(set(EVALUATION_ORDER))
+assert len(STRATEGIES) >= 3, "T3.4 compares at least two strategies against unweighted"
+assert len(STRATEGIES) == len(set(STRATEGIES)), "STRATEGIES repeats a strategy"
+assert STRATEGIES[0] == DEFAULT_STRATEGY == UNWEIGHTED_STRATEGY, (
+    "the unweighted reference must be the first strategy so the report stays append-only"
+)
+assert set(STRATEGIES) == {
+    UNWEIGHTED_STRATEGY,
+    CLASS_WEIGHT_STRATEGY,
+    OVERSAMPLE_STRATEGY,
+}
 assert DEFAULT_REPORT_PATH.suffix == ".csv"
 
 
@@ -274,15 +349,293 @@ def build_estimators() -> dict[str, object]:
     return estimators
 
 
-def _resolve_estimators(estimators: dict[str, object] | None) -> dict[str, object]:
-    """Return ``estimators`` (a fresh default when ``None``) in :data:`MODEL_ORDER`.
+# --------------------------------------------------------------------------- #
+# Imbalance strategies (T3.4)
+# --------------------------------------------------------------------------- #
 
-    A caller may pass a subset (T3.4 will pass imbalance strategies); the returned
+
+def _take_rows(values, positions: np.ndarray):
+    """Select ``positions`` from an array-like, keeping its type where possible."""
+    if hasattr(values, "iloc"):
+        return values.iloc[positions]
+    return np.asarray(values)[positions]
+
+
+class MinorityOversampler(BaseEstimator):
+    """Random oversampling of the minority class to a 1:1 ratio (T3.4).
+
+    A small, sklearn-compatible resampler: ``fit`` only *counts* the classes and
+    never stores rows, and ``resample`` returns a new, larger training matrix
+    made of the original rows plus duplicate minority rows drawn with
+    replacement. The class ratio after resampling is exactly 1:1
+    (``n_resampled_rows_ == 2 * n_majority_fit_``).
+
+    Two properties matter for honest CV:
+
+    * the resampler holds **no data** after ``fit`` (only counts and class
+      labels), so a clone fitted in one fold cannot carry rows into another;
+    * ``random_state=42`` seeds a fresh ``numpy.random.Generator`` per call, so
+      the duplicated positions are deterministic and independent of call order.
+
+    An already-balanced input is a documented no-op: the original ``X``/``y`` are
+    returned unchanged, because duplicating nothing is the correct behaviour and
+    the class ratio is already the target.
+    """
+
+    def __init__(self, random_state: int = 42) -> None:
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        """Record the class counts of ``(X, y)``; return ``self``."""
+        labels = np.asarray(y).astype("int64").ravel()
+        if labels.shape[0] != len(X):
+            raise ModelingError(
+                f"X has {len(X)} rows but y has {labels.shape[0]}; cannot resample"
+            )
+        classes, counts = np.unique(labels, return_counts=True)
+        if len(classes) != 2:
+            raise ModelingError(
+                "MinorityOversampler needs exactly two classes, "
+                f"got {len(classes)}; stratified folds keep both, so this means "
+                "the caller passed a single-class frame"
+            )
+        minority_index = int(np.argmin(counts))
+        self.classes_ = classes
+        self.minority_class_ = classes[minority_index]
+        self.majority_class_ = classes[1 - minority_index]
+        self.n_fit_rows_ = int(labels.shape[0])
+        self.n_minority_fit_ = int(counts[minority_index])
+        self.n_majority_fit_ = int(counts[1 - minority_index])
+        self.n_resampled_rows_ = 2 * self.n_majority_fit_
+        return self
+
+    def resample(self, X, y):
+        """Return ``(X, y)`` with minority rows duplicated to a 1:1 ratio."""
+        labels = np.asarray(y).astype("int64").ravel()
+        if not hasattr(self, "n_majority_fit_"):
+            raise ModelingError("call fit (or fit_resample) before resample")
+        if labels.shape[0] != self.n_fit_rows_:
+            raise ModelingError(
+                "resample was given a different row count than the fit call; the "
+                "resampler must only see the rows it counted"
+            )
+        n_extra = self.n_majority_fit_ - self.n_minority_fit_
+        if n_extra <= 0:
+            # Already balanced: nothing to duplicate, no synthetic row invented.
+            return X, y
+
+        minority_positions = np.flatnonzero(labels == self.minority_class_)
+        generator = np.random.default_rng(self.random_state)
+        chosen = generator.choice(minority_positions, size=n_extra, replace=True)
+        positions = np.concatenate(
+            [np.arange(labels.shape[0], dtype=np.intp), chosen.astype(np.intp)]
+        )
+        return _take_rows(X, positions), _take_rows(y, positions)
+
+    def fit_resample(self, X, y):
+        """Fit the counts and return the resampled ``(X, y)`` in one call."""
+        self.fit(X, y)
+        return self.resample(X, y)
+
+
+class ResampledClassifier(ClassifierMixin, BaseEstimator):
+    """A classifier that resamples its training rows before fitting the model.
+
+    The wrapper is the *model step* of the canonical pipeline
+    (``clean -> features -> preprocessor -> model``), so the preprocessor is
+    fitted on the original training rows and the resampler only ever sees the
+    transformed **fold-training** matrix. ``predict``/``predict_proba`` delegate
+    to the fitted inner estimator and never resample: scoring a held-out or
+    validation row is a pure transform, so no evaluation row can enter a fit.
+
+    ``random_state`` lives on the resampler, not here; ``build_strategy_estimators``
+    constructs ``MinorityOversampler(random_state=42)``.
+    """
+
+    def __init__(self, estimator=None, resampler=None) -> None:
+        self.estimator = estimator
+        self.resampler = resampler
+
+    def fit(self, X, y):
+        if self.estimator is None:
+            raise ModelingError("ResampledClassifier needs an estimator to fit")
+        resampler = (
+            self.resampler
+            if self.resampler is not None
+            else MinorityOversampler(random_state=42)
+        )
+        X_resampled, y_resampled = resampler.fit_resample(X, y)
+        self.resampler_ = resampler
+        self.estimator_ = clone(self.estimator).fit(X_resampled, y_resampled)
+        self.classes_ = self.estimator_.classes_
+        self.n_fit_rows_ = int(np.asarray(y).ravel().shape[0])
+        self.n_resampled_rows_ = int(np.asarray(y_resampled).ravel().shape[0])
+        return self
+
+    def predict(self, X):
+        return self.estimator_.predict(X)
+
+    def predict_proba(self, X):
+        return self.estimator_.predict_proba(X)
+
+
+def _accepts_sample_weight(estimator) -> bool:
+    """True when ``estimator.fit`` takes a ``sample_weight`` argument."""
+    try:
+        parameters = inspect.signature(estimator.fit).parameters
+    except (TypeError, ValueError):  # pragma: no cover - exotic estimator
+        return False
+    return "sample_weight" in parameters
+
+
+class BalancedSampleWeightClassifier(ClassifierMixin, BaseEstimator):
+    """Fit an estimator with balanced per-class sample weights (T3.4).
+
+    ``class_weight="balanced"`` and balanced sample weights are the same
+    re-weighting: scikit-learn defines the balanced class weight as
+    ``n_samples / (n_classes * bincount(y))`` and applies it by multiplying the
+    per-row sample weight. This wrapper exists only because
+    ``GradientBoostingClassifier`` exposes ``sample_weight`` but not
+    ``class_weight`` in scikit-learn 1.9; using it keeps
+    :data:`CLASS_WEIGHT_STRATEGY` one strategy instead of two.
+
+    The wrapper stores no rows: it derives one weight per training row from
+    ``y``, fits a clone of the inner estimator, and delegates
+    ``predict``/``predict_proba``. The input matrix and the preprocessing are
+    untouched, which is what the strategy claims to isolate.
+    """
+
+    def __init__(self, estimator=None) -> None:
+        self.estimator = estimator
+
+    def fit(self, X, y):
+        if self.estimator is None:
+            raise ModelingError("BalancedSampleWeightClassifier needs an estimator")
+        labels = np.asarray(y).ravel()
+        classes, counts = np.unique(labels, return_counts=True)
+        weights = labels.shape[0] / (len(classes) * counts.astype("float64"))
+        weight_by_class = {
+            label: float(weight) for label, weight in zip(classes.tolist(), weights)
+        }
+        sample_weight = np.asarray(
+            [weight_by_class[value] for value in labels.tolist()], dtype="float64"
+        )
+        self.estimator_ = clone(self.estimator).fit(X, y, sample_weight=sample_weight)
+        self.classes_ = self.estimator_.classes_
+        self.class_weight_ = weight_by_class
+        return self
+
+    def predict(self, X):
+        return self.estimator_.predict(X)
+
+    def predict_proba(self, X):
+        return self.estimator_.predict_proba(X)
+
+
+def _apply_strategy(strategy: str, base: dict[str, object]) -> dict[str, object]:
+    """Derive the ``strategy``-appropriate estimators from a base mapping.
+
+    ``unweighted`` returns the base estimators untouched. ``class_weight_balanced``
+    sets ``class_weight="balanced"`` where the estimator exposes it and falls back
+    to the numerically identical balanced ``sample_weight`` where it does not
+    (only gradient boosting in :data:`MODEL_ORDER`). ``random_oversample`` wraps
+    every non-dummy estimator in :class:`ResampledClassifier`. The dummy is
+    excluded from both non-unweighted strategies: it is a reference floor, not a
+    model to re-weight.
+    """
+    if strategy not in STRATEGIES:
+        raise ModelingError(
+            f"unknown strategy {strategy!r}; expected one of {list(STRATEGIES)}"
+        )
+    if strategy == UNWEIGHTED_STRATEGY:
+        return {name: base[name] for name in MODEL_ORDER if name in base}
+
+    derived: dict[str, object] = {}
+    for name in MODEL_ORDER:
+        if name not in base or name == DUMMY_MODEL:
+            continue
+        estimator = base[name]
+        if strategy == CLASS_WEIGHT_STRATEGY:
+            if "class_weight" in estimator.get_params(deep=False):
+                derived[name] = clone(estimator).set_params(class_weight="balanced")
+            elif _accepts_sample_weight(estimator):
+                # Same balanced arithmetic through sample_weight; used for
+                # GradientBoostingClassifier, which has no class_weight.
+                derived[name] = BalancedSampleWeightClassifier(
+                    estimator=clone(estimator)
+                )
+            else:
+                raise ModelingError(
+                    f"{name} accepts neither class_weight nor sample_weight; it "
+                    f"cannot run under the {CLASS_WEIGHT_STRATEGY} strategy"
+                )
+        else:  # OVERSAMPLE_STRATEGY
+            derived[name] = ResampledClassifier(
+                estimator=clone(estimator),
+                resampler=MinorityOversampler(random_state=42),
+            )
+    return derived
+
+
+def build_strategy_estimators(strategy: str = DEFAULT_STRATEGY) -> dict[str, object]:
+    """Return fresh, **unfitted** estimators configured for ``strategy``.
+
+    * ``unweighted`` -- exactly :func:`build_estimators`, the T3.3 specification.
+    * ``class_weight_balanced`` -- the four non-dummy estimators re-weighted for
+      the class imbalance: ``class_weight="balanced"`` on logistic regression,
+      random forest and extra trees, and the identical balanced ``sample_weight``
+      on gradient boosting (which has no ``class_weight``). The dummy is absent:
+      a prior predictor has no class weights and is reported once as the
+      reference floor.
+    * ``random_oversample`` -- the four non-dummy estimators wrapped in
+      :class:`ResampledClassifier` with ``MinorityOversampler(random_state=42)``.
+      Resampling happens inside the model step, after the preprocessor, so it is
+      fold-local by construction.
+
+    Every returned object is fresh and unfitted, and ``random_state=42`` is set
+    wherever an estimator or resampler accepts it, so two runs are identical.
+    """
+    if strategy not in STRATEGIES:
+        raise ModelingError(
+            f"unknown strategy {strategy!r}; expected one of {list(STRATEGIES)}"
+        )
+    return _apply_strategy(strategy, build_estimators())
+
+
+def _resolve_strategies(strategies) -> tuple[str, ...]:
+    """Validate a strategy selection and return it in the documented order."""
+    if strategies is None:
+        return STRATEGIES
+    resolved = tuple(strategies)
+    if not resolved:
+        raise ModelingError("strategies must not be empty")
+    if len(set(resolved)) != len(resolved):
+        raise ModelingError(f"strategies repeats a strategy: {list(resolved)}")
+    unknown = [name for name in resolved if name not in STRATEGIES]
+    if unknown:
+        raise ModelingError(
+            f"unknown strategies {sorted(unknown)}; expected a subset of {list(STRATEGIES)}"
+        )
+    # Documented order, not caller order, so the table (and the written bytes)
+    # never depend on how a caller happened to list the strategies.
+    return tuple(name for name in STRATEGIES if name in resolved)
+
+
+def _resolve_estimators(
+    estimators: dict[str, object] | None,
+    strategy: str = DEFAULT_STRATEGY,
+) -> dict[str, object]:
+    """Return ``strategy``-configured estimators in :data:`MODEL_ORDER`.
+
+    ``estimators=None`` builds the strategy defaults through
+    :func:`build_strategy_estimators`. A caller-supplied mapping is validated
+    against :data:`MODEL_ORDER` and then passed through :func:`_apply_strategy`,
+    so an explicit subset still runs under the requested strategy. The returned
     order is always the documented order, and an unknown name is rejected instead
     of silently ignored, so a typo cannot quietly shrink the comparison.
     """
     if estimators is None:
-        return build_estimators()
+        return build_strategy_estimators(strategy)
     resolved = dict(estimators)
     if not resolved:
         raise ModelingError("estimators must not be empty")
@@ -291,7 +644,8 @@ def _resolve_estimators(estimators: dict[str, object] | None) -> dict[str, objec
         raise ModelingError(
             f"unknown estimator names {unknown}; expected a subset of {list(MODEL_ORDER)}"
         )
-    return {name: resolved[name] for name in MODEL_ORDER if name in resolved}
+    ordered = {name: resolved[name] for name in MODEL_ORDER if name in resolved}
+    return _apply_strategy(strategy, ordered)
 
 
 # --------------------------------------------------------------------------- #
@@ -442,13 +796,16 @@ def _finalise(rows: list[dict[str, object]]) -> pd.DataFrame:
         raise ModelingError(f"comparison rows are missing columns: {missing}")
 
     evaluation_rank = {name: rank for rank, name in enumerate(EVALUATION_ORDER)}
+    strategy_rank = {name: rank for rank, name in enumerate(STRATEGIES)}
     model_rank = {name: rank for rank, name in enumerate(MODEL_ORDER)}
     metric_rank = {name: rank for rank, name in enumerate(METRIC_ORDER)}
     frame["_evaluation"] = frame["evaluation"].map(evaluation_rank)
+    frame["_strategy"] = frame["strategy"].map(strategy_rank)
     frame["_model"] = frame["model"].map(model_rank)
     frame["_metric"] = frame["metric"].map(metric_rank)
     unknown = {
         "evaluation": frame.loc[frame["_evaluation"].isna(), "evaluation"].unique(),
+        "strategy": frame.loc[frame["_strategy"].isna(), "strategy"].unique(),
         "model": frame.loc[frame["_model"].isna(), "model"].unique(),
         "metric": frame.loc[frame["_metric"].isna(), "metric"].unique(),
     }
@@ -456,8 +813,11 @@ def _finalise(rows: list[dict[str, object]]) -> pd.DataFrame:
         if len(values):
             raise ModelingError(f"unknown {kind} value(s): {sorted(map(str, values))}")
 
+    # ``strategy`` is sorted by the documented STRATEGIES rank (not
+    # lexicographically) so ``unweighted`` -- the T3.3 rows -- stays first and the
+    # T3.4 report is an append-only extension of the committed table.
     ordered = frame.sort_values(
-        ["_evaluation", "strategy", "_model", "_metric"], kind="stable"
+        ["_evaluation", "_strategy", "_model", "_metric"], kind="stable"
     )
     return ordered.loc[:, list(COMPARISON_COLUMNS)].reset_index(drop=True)
 
@@ -473,8 +833,9 @@ def cross_validate_models(
     cv: int = CV_FOLDS,
     random_state: int = 42,
     estimators: dict[str, object] | None = None,
+    strategies: tuple[str, ...] | list[str] = STRATEGIES,
 ) -> pd.DataFrame:
-    """Run stratified ``cv``-fold CV of every estimator on **training rows only**.
+    """Run stratified ``cv``-fold CV of every (strategy, estimator) on training rows.
 
     ``train_frame`` is an explicit training frame (strict 21-column cleaned
     schema: ``customerID``, the 19 features and ``Churn``). This function never
@@ -485,51 +846,64 @@ def cross_validate_models(
     scaling, one-hot encoding and the estimator -- is rebuilt from a fresh,
     cloned estimator and fitted on that fold's training rows only. The held-out
     fold is then scored with ``predict_proba``, so every number in the returned
-    table comes from real out-of-fold predictions.
+    table comes from real out-of-fold predictions. For
+    :data:`OVERSAMPLE_STRATEGY` the resampler is the pipeline's model step, so it
+    is refit per fold on that fold's training rows and can never see a held-out
+    row.
 
-    Returns a tidy long frame: one row per (model, metric) with ``strategy``
-    (``"unweighted"``), ``evaluation`` (``"cv_train"``), ``n_folds``,
-    ``n_train_rows``, ``n_eval_rows`` (total out-of-fold prediction rows),
-    ``metric``, the fixed ``threshold``, ``mean``, ``std`` (population, ddof=0),
-    ``min``, ``max`` and ``fold_scores`` (a tuple of the ``cv`` per-fold values,
-    rendered as a stably rounded ``;``-separated string only when written out).
-    Sorted deterministically.
+    Returns a tidy long frame: one row per (strategy, model, metric) with
+    ``strategy`` (one of :data:`STRATEGIES`), ``evaluation`` (``"cv_train"``),
+    ``n_folds``, ``n_train_rows`` (the **original** training row count, for every
+    strategy -- it never reports the resampled fit size), ``n_eval_rows`` (total
+    out-of-fold prediction rows), ``metric``, the fixed ``threshold``, ``mean``,
+    ``std`` (population, ddof=0), ``min``, ``max`` and ``fold_scores`` (a tuple
+    of the ``cv`` per-fold values, rendered as a stably rounded ``;``-separated
+    string only when written out). Sorted deterministically.
+
+    The dummy floor is emitted only under ``unweighted``: it is a reference
+    prior, not a model that can be meaningfully re-weighted.
     """
     folds_count = check_fold_count(cv)
-    resolved = _resolve_estimators(estimators)
+    resolved_strategies = _resolve_strategies(strategies)
     features, target = training_features_and_target(train_frame)
     folds = fold_indices(target, cv=folds_count, random_state=random_state)
 
     rows: list[dict[str, object]] = []
-    for model_name, estimator in resolved.items():
-        per_metric: dict[str, list[float]] = {metric: [] for metric in METRIC_ORDER}
-        for fit_positions, held_out_positions in folds:
-            # Fresh pipeline + fresh estimator per fold: no fitted state, no
-            # fitted scaler, no fitted encoder survives from another fold.
-            pipeline = build_model_pipeline(clone(estimator))
-            pipeline.fit(
-                features.iloc[fit_positions], target.iloc[fit_positions]
-            )
-            probabilities = pipeline.predict_proba(features.iloc[held_out_positions])[:, 1]
-            fold_scores = score_probabilities(
-                target.iloc[held_out_positions], probabilities
-            )
-            for metric in METRIC_ORDER:
-                per_metric[metric].append(fold_scores[metric])
-
-        for metric in METRIC_ORDER:
-            rows.append(
-                _summary_row(
-                    model=model_name,
-                    strategy=DEFAULT_STRATEGY,
-                    evaluation=CV_EVALUATION,
-                    metric=metric,
-                    scores=per_metric[metric],
-                    n_folds=folds_count,
-                    n_train_rows=len(features),
-                    n_eval_rows=len(features),
+    for strategy in resolved_strategies:
+        resolved = _resolve_estimators(estimators, strategy)
+        for model_name, estimator in resolved.items():
+            per_metric: dict[str, list[float]] = {metric: [] for metric in METRIC_ORDER}
+            for fit_positions, held_out_positions in folds:
+                # Fresh pipeline + fresh estimator per fold: no fitted state, no
+                # fitted scaler, no fitted encoder survives from another fold.
+                pipeline = build_model_pipeline(clone(estimator))
+                pipeline.fit(
+                    features.iloc[fit_positions], target.iloc[fit_positions]
                 )
-            )
+                probabilities = pipeline.predict_proba(
+                    features.iloc[held_out_positions]
+                )[:, 1]
+                fold_scores = score_probabilities(
+                    target.iloc[held_out_positions], probabilities
+                )
+                for metric in METRIC_ORDER:
+                    per_metric[metric].append(fold_scores[metric])
+
+            for metric in METRIC_ORDER:
+                rows.append(
+                    _summary_row(
+                        model=model_name,
+                        strategy=strategy,
+                        evaluation=CV_EVALUATION,
+                        metric=metric,
+                        scores=per_metric[metric],
+                        n_folds=folds_count,
+                        # Always the original training rows, never the resampled
+                        # fit size, so the column keeps the T3.3 meaning.
+                        n_train_rows=len(features),
+                        n_eval_rows=len(features),
+                    )
+                )
     return _finalise(rows)
 
 
@@ -541,15 +915,18 @@ def cross_validate_models(
 def validation_metrics(
     train_frame: pd.DataFrame,
     validation_frame: pd.DataFrame,
+    *,
+    strategies: tuple[str, ...] | list[str] = STRATEGIES,
 ) -> pd.DataFrame:
-    """Score every estimator on the validation rows after one training-only fit.
+    """Score every (strategy, estimator) on the validation rows after one fit.
 
-    This is the single-fold view of the same five models, in the same long schema
+    This is the single-fold view of the same models, in the same long schema
     with ``evaluation="validation_single_fold"``, ``n_folds=1`` and ``std=0.0``.
-    It exists so the T3.3 CV numbers can be read next to the T3.1/T3.2 notebook
+    It exists so the CV numbers can be read next to the T3.1/T3.2 notebook
     numbers on the same rows; it is **not** a second selection opportunity.
 
-    Leakage discipline:
+    Every strategy is fitted on ``train_frame`` only and scored on
+    ``validation_frame``:
 
     * the pipeline is fitted with :func:`src.preprocessing.fit_model_pipeline` on
       ``train_frame`` only;
@@ -561,11 +938,17 @@ def validation_metrics(
       as a labelled frame, so no validation row can be inside the fitting set;
     * the preprocessor fingerprint of every model is asserted equal to the one of
       a pipeline fitted through the same training-only entry point, so the
-      comparison really does isolate the estimator and not the preprocessing.
+      comparison really does isolate the estimator (or its resampling wrapper)
+      and not the preprocessing. For :data:`CLASS_WEIGHT_STRATEGY` and
+      :data:`OVERSAMPLE_STRATEGY` this is the direct evidence that the strategy
+      never touches the transformation;
+    * for :data:`OVERSAMPLE_STRATEGY` the resampler is the pipeline's model step,
+      so it only ever sees the training rows and the validation rows are scored
+      without any resampling.
 
     Raises :class:`ModelingError` on any violation.
     """
-    resolved = _resolve_estimators(None)
+    resolved_strategies = _resolve_strategies(strategies)
     features, target = training_features_and_target(train_frame)
     validation_features, validation_target = training_features_and_target(validation_frame)
 
@@ -586,39 +969,41 @@ def validation_metrics(
     )
 
     rows: list[dict[str, object]] = []
-    for model_name, estimator in resolved.items():
-        pipeline, _, _ = fit_model_pipeline(train_frame, clone(estimator))
-        preprocessor = pipeline.named_steps["preprocessor"]
-        if fitted_parameters_fingerprint(preprocessor) != reference_fingerprint:
-            raise ModelingError(
-                f"{model_name}: the preprocessing fitted for scoring differs from the "
-                "one fitted on the training features; the comparison would not "
-                "isolate the estimator"
-            )
-
-        before = fitted_parameters_fingerprint(preprocessor)
-        probabilities = pipeline.predict_proba(validation_features)[:, 1]
-        after = fitted_parameters_fingerprint(preprocessor)
-        if before != after:
-            raise ModelingError(
-                f"{model_name}: scoring the validation rows changed the fitted "
-                "parameters; the validation rows must only be transformed"
-            )
-
-        scores = score_probabilities(validation_target, probabilities)
-        for metric in METRIC_ORDER:
-            rows.append(
-                _summary_row(
-                    model=model_name,
-                    strategy=DEFAULT_STRATEGY,
-                    evaluation=VALIDATION_EVALUATION,
-                    metric=metric,
-                    scores=[scores[metric]],
-                    n_folds=1,
-                    n_train_rows=len(features),
-                    n_eval_rows=len(validation_features),
+    for strategy in resolved_strategies:
+        resolved = build_strategy_estimators(strategy)
+        for model_name, estimator in resolved.items():
+            pipeline, _, _ = fit_model_pipeline(train_frame, clone(estimator))
+            preprocessor = pipeline.named_steps["preprocessor"]
+            if fitted_parameters_fingerprint(preprocessor) != reference_fingerprint:
+                raise ModelingError(
+                    f"{model_name} ({strategy}): the preprocessing fitted for scoring "
+                    "differs from the one fitted on the training features; the "
+                    "comparison would not isolate the estimator"
                 )
-            )
+
+            before = fitted_parameters_fingerprint(preprocessor)
+            probabilities = pipeline.predict_proba(validation_features)[:, 1]
+            after = fitted_parameters_fingerprint(preprocessor)
+            if before != after:
+                raise ModelingError(
+                    f"{model_name} ({strategy}): scoring the validation rows changed "
+                    "the fitted parameters; the validation rows must only be transformed"
+                )
+
+            scores = score_probabilities(validation_target, probabilities)
+            for metric in METRIC_ORDER:
+                rows.append(
+                    _summary_row(
+                        model=model_name,
+                        strategy=strategy,
+                        evaluation=VALIDATION_EVALUATION,
+                        metric=metric,
+                        scores=[scores[metric]],
+                        n_folds=1,
+                        n_train_rows=len(features),
+                        n_eval_rows=len(validation_features),
+                    )
+                )
     return _finalise(rows)
 
 
@@ -663,6 +1048,7 @@ def build_model_comparison(
     validation_frame: pd.DataFrame | None = None,
     *,
     cv: int = CV_FOLDS,
+    strategies: tuple[str, ...] | list[str] = STRATEGIES,
 ) -> pd.DataFrame:
     """Return the full tidy comparison table: CV on training rows + one validation fold.
 
@@ -675,15 +1061,18 @@ def build_model_comparison(
 
     Rows come back sorted by (evaluation, strategy, model, metric), so the table
     is reproducible and :func:`save_model_comparison` writes identical bytes for
-    identical inputs.
+    identical inputs. The ``unweighted`` rows keep their T3.3 values and stay
+    first, so a regeneration is an append-only extension of the committed table.
     """
     if train_frame is None:
         train_frame = load_clean_train_frame()
     if validation_frame is None:
         validation_frame = load_validation_frame()
 
-    cv_table = cross_validate_models(train_frame, cv=cv)
-    validation_table = validation_metrics(train_frame, validation_frame)
+    cv_table = cross_validate_models(train_frame, cv=cv, strategies=strategies)
+    validation_table = validation_metrics(
+        train_frame, validation_frame, strategies=strategies
+    )
     return _finalise(
         pd.concat([cv_table, validation_table], ignore_index=True).to_dict("records")
     )
@@ -734,24 +1123,36 @@ def main() -> None:
     print(f"cross-validation: stratified {CV_FOLDS}-fold on training rows only "
           f"(random_state=42), whole pipeline refit per fold")
     print(f"models ({len(MODEL_ORDER)}): {', '.join(MODEL_ORDER)}")
+    print(f"strategies ({len(STRATEGIES)}): {', '.join(STRATEGIES)}")
     print(f"metrics ({len(METRIC_ORDER)}): {', '.join(METRIC_ORDER)}; "
           f"threshold {DECISION_THRESHOLD} for "
           f"{', '.join(sorted(THRESHOLDED_METRICS))} (not tuned; T4.2 owns it)")
+    print("note: ROC-AUC/PR-AUC are threshold-free; the other four stay at the "
+          "inherited 0.5 cut and are not optimised for a weighted/resampled scale")
     print()
-    for metric in ("pr_auc", "roc_auc"):
-        block = cv_rows.loc[cv_rows["metric"] == metric].set_index("model")
-        print(f"CV {metric} (mean ± std over {CV_FOLDS} folds)")
-        for model_name in MODEL_ORDER:
-            row = block.loc[model_name]
-            print(
-                f"  {model_name:20s} {row['mean']:.6f} ± {row['std']:.6f}  "
-                f"[{row['min']:.6f}, {row['max']:.6f}]  folds: {row['fold_scores']}"
-            )
+    for strategy in STRATEGIES:
+        block = cv_rows.loc[cv_rows["strategy"] == strategy]
+        print(f"strategy: {strategy}")
+        for metric in ("pr_auc", "roc_auc"):
+            metric_rows = block.loc[block["metric"] == metric].set_index("model")
+            print(f"  CV {metric} (mean ± std over {CV_FOLDS} folds)")
+            for model_name in MODEL_ORDER:
+                if model_name not in metric_rows.index:
+                    continue
+                row = metric_rows.loc[model_name]
+                print(
+                    f"    {model_name:20s} {row['mean']:.6f} ± {row['std']:.6f}  "
+                    f"[{row['min']:.6f}, {row['max']:.6f}]  folds: {row['fold_scores']}"
+                )
         print()
 
     print(f"rows written: {len(frame)} "
           f"({len(MODEL_ORDER)} models x {len(METRIC_ORDER)} metrics x "
-          f"{len(EVALUATION_ORDER)} evaluations)")
+          f"{len(EVALUATION_ORDER)} evaluations for unweighted, plus the "
+          f"{len(MODEL_ORDER) - 1} real models x {len(STRATEGIES) - 1} extra "
+          f"strategies; the dummy floor is reported once per evaluation)")
+    print("n_train_rows is always the original training row count; "
+          "random_oversample fits on 2 x the majority count inside each fold")
     try:
         shown = path.relative_to(PROJECT_ROOT)
     except ValueError:
