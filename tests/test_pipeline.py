@@ -20,7 +20,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 import src.preprocessing as preprocessing_module
-from src.data import CATEGORICAL_FEATURES, FEATURE_COLUMNS, DataCleaningError
+from src.data import CATEGORICAL_FEATURES, FEATURE_COLUMNS, KNOWN_CATEGORIES, DataCleaningError
 from src.features import ALL_FEATURE_COLUMNS, EngineeredFeatureTransformer
 from src.preprocessing import (
     BILLING_CANDIDATES,
@@ -413,6 +413,42 @@ def test_model_step_receives_the_pipeline_matrix(train_frame):
 # --------------------------------------------------------------------------- #
 # 4. No refit on transform
 # --------------------------------------------------------------------------- #
+
+
+def test_padded_known_category_is_encoded_exactly_like_the_unpadded_value(
+    fitted, train_frame
+):
+    """Rule R8 regression: padding must not silently zero a known category.
+
+    Before the fix, ``clean_inference_frame`` stored the padding while the
+    domain check stripped it, so the value passed validation and then reached
+    ``OneHotEncoder(handle_unknown="ignore")`` as an *unknown* level: the row was
+    one-hot-encoded as an all-zero ``PaymentMethod`` block, losing that signal
+    with no error. The padded rows must now produce exactly the unpadded matrix.
+    """
+    pipeline, _, _ = fitted
+    scoring = as_raw_like(train_frame).iloc[:5].copy()
+    assert set(scoring["PaymentMethod"]) <= KNOWN_CATEGORIES["PaymentMethod"]
+
+    padded = scoring.copy(deep=True)
+    padded["PaymentMethod"] = " " + padded["PaymentMethod"].astype("string") + " "
+
+    from_padded = transform_pipeline_inference(pipeline, padded)
+    from_unpadded = transform_pipeline_inference(pipeline, scoring)
+    np.testing.assert_array_equal(from_padded, from_unpadded)
+
+    names = model_feature_names(pipeline)
+    columns = [
+        position
+        for position, name in enumerate(names)
+        if name.startswith("nominal__PaymentMethod_")
+    ]
+    assert columns, "the fitted matrix has no PaymentMethod one-hot columns"
+    block = from_padded[:, columns]
+    assert not (block.sum(axis=1) == 0.0).any(), (
+        "a padded known PaymentMethod was encoded as an all-zero block, so the "
+        "value was treated as an unknown level"
+    )
 
 
 def test_transform_does_not_change_fitted_parameters(fitted, train_frame):

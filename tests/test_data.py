@@ -22,6 +22,7 @@ from src.data import (
     coerce_total_charges,
     encode_target,
     fill_new_customer_total_charges,
+    normalize_categorical_features,
     split_features_target,
     validate_cleaned_features,
     validate_cleaned_frame,
@@ -497,3 +498,104 @@ def test_cleaning_does_not_depend_on_other_splits(raw):
 def test_raw_data_and_split_indices_unchanged():
     assert hashlib.sha256(RAW_PATH.read_bytes()).hexdigest() == RAW_SHA256
     assert hashlib.sha256(INDICES_PATH.read_bytes()).hexdigest() == INDICES_SHA256
+
+
+# --------------------------------------------------------------------------- #
+# Categorical whitespace normalisation (rule R8)
+# --------------------------------------------------------------------------- #
+
+PADDED_PAYMENT_METHOD = " Bank transfer (automatic) "
+PADDED_CONTRACT = "  One year  "
+
+
+def test_clean_frame_strips_a_padded_known_category(raw):
+    frame = raw.iloc[[0]].copy()
+    frame["PaymentMethod"] = PADDED_PAYMENT_METHOD
+
+    cleaned = clean_frame(frame)
+
+    assert cleaned["PaymentMethod"].tolist() == ["Bank transfer (automatic)"]
+    # Normalisation only: `.str.strip()` keeps the raw column's dtype label.
+    assert cleaned["PaymentMethod"].dtype == raw["PaymentMethod"].dtype
+
+
+def test_clean_inference_frame_strips_a_padded_known_category(raw):
+    scoring = raw.drop(columns=[ID_COLUMN, TARGET]).iloc[[0]].copy()
+    scoring["PaymentMethod"] = PADDED_PAYMENT_METHOD
+
+    cleaned = clean_inference_frame(scoring)
+
+    assert cleaned["PaymentMethod"].tolist() == ["Bank transfer (automatic)"]
+    assert cleaned["PaymentMethod"].dtype == raw["PaymentMethod"].dtype
+
+
+@pytest.mark.parametrize(
+    "column, padded, plain",
+    [
+        ("PaymentMethod", PADDED_PAYMENT_METHOD, "Bank transfer (automatic)"),
+        ("Contract", PADDED_CONTRACT, "One year"),
+    ],
+)
+def test_padded_known_category_cleans_to_the_same_row_as_unpadded(column, padded, plain):
+    padded_cleaned = clean_frame(make_frame(**{column: padded}))
+    plain_cleaned = clean_frame(make_frame(**{column: plain}))
+
+    pd.testing.assert_frame_equal(padded_cleaned, plain_cleaned)
+
+
+def test_padded_unknown_category_still_raises_on_the_training_path():
+    """R8 normalises whitespace only; it must not turn an unknown level into one."""
+    with pytest.raises(DataCleaningError, match="unknown categories"):
+        clean_frame(make_frame(PaymentMethod=" Crypto wallet "))
+
+
+def test_whitespace_only_category_raises_on_both_paths():
+    with pytest.raises(DataCleaningError, match="rule R8"):
+        clean_frame(make_frame(PaymentMethod="   "))
+
+    scoring = make_frame(PaymentMethod="   ").drop(columns=[ID_COLUMN, TARGET])
+    with pytest.raises(DataCleaningError, match="rule R8"):
+        clean_inference_frame(scoring)
+
+
+def test_non_string_categorical_column_is_still_rejected(raw):
+    """The normaliser must not coerce a non-string column into passing the dtype check."""
+    frame = raw.iloc[[0]].copy()
+    frame["gender"] = 0
+    normalize_categorical_features(frame)
+
+    assert frame["gender"].dtype == "int64"
+    assert frame["gender"].tolist() == [0]
+    with pytest.raises(DataCleaningError, match="must be a string dtype"):
+        validate_cleaned_features(frame)
+
+    scoring = make_frame(gender=0).drop(columns=[ID_COLUMN, TARGET])
+    with pytest.raises(DataCleaningError, match="must be a string dtype"):
+        clean_inference_frame(scoring)
+
+
+def test_padded_categorical_cleaning_is_idempotent_and_does_not_mutate_input():
+    frame = make_frame(PaymentMethod=PADDED_PAYMENT_METHOD, Contract=PADDED_CONTRACT)
+    before = frame.copy(deep=True)
+
+    once = clean_frame(frame)
+    twice = clean_frame(once)
+
+    pd.testing.assert_frame_equal(frame, before)
+    pd.testing.assert_frame_equal(twice, once)
+    assert once["PaymentMethod"].tolist() == ["Bank transfer (automatic)"]
+    assert once["Contract"].tolist() == ["One year"]
+
+
+def test_inference_and_training_paths_agree_on_a_padded_row(raw):
+    padded = raw.iloc[[0]].copy()
+    padded["PaymentMethod"] = PADDED_PAYMENT_METHOD
+    padded["Contract"] = PADDED_CONTRACT
+
+    training = clean_frame(padded)[list(FEATURE_COLUMNS)]
+    scoring = clean_inference_frame(padded.drop(columns=[ID_COLUMN, TARGET]))
+
+    pd.testing.assert_frame_equal(scoring, training)
+    assert training["PaymentMethod"].tolist() == ["Bank transfer (automatic)"]
+    assert training["Contract"].tolist() == ["One year"]
+

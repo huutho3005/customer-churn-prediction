@@ -46,6 +46,19 @@ R7. Non-finite numeric values (``inf`` / ``-inf``, including the strings
     ``"inf"``/``"NaN"`` that ``pd.to_numeric`` would otherwise accept) raise
     ``DataCleaningError``. ``NaN`` is never a valid final value for a numeric
     feature.
+R8. Whitespace surrounding a categorical value is not significant: the value is
+    **normalised (stripped) and stored stripped**, so the domain check and the
+    one-hot encoder can never disagree about a known category. A padded known
+    level is validated as that level *and* encoded as that level; the padding is
+    not carried into the stored value. This closes the failure where a padded
+    known category passed the (stripping) domain check but reached
+    ``OneHotEncoder(handle_unknown="ignore")`` as an unknown level and was
+    silently one-hot-encoded as an all-zero block, costing the row its category
+    signal with no error. A categorical value that is **empty after stripping**
+    raises ``DataCleaningError``, because it is not a category. R8 is
+    normalisation only: no value is invented, imputed or replaced by another
+    category, and -- unlike R2's fill -- it makes no assumption about the data,
+    since the stripped value is exactly the value the input already contained.
 
 Training path vs. inference path
 --------------------------------
@@ -56,7 +69,8 @@ Training path vs. inference path
   and ``Churn`` is absent by definition at scoring time. Both are ignored if
   present, and the returned frame contains features only.
 * Both paths share :func:`coerce_numeric_feature`,
-  :func:`fill_new_customer_total_charges` and the same validators, so a scoring
+  :func:`fill_new_customer_total_charges`,
+  :func:`normalize_categorical_features` and the same validators, so a scoring
   row is cleaned exactly as the equivalent training row.
 
 Leakage note
@@ -239,10 +253,48 @@ def validate_feature_schema(frame: pd.DataFrame, *, allow_extra: bool = False) -
         raise DataCleaningError("frame has no rows")
 
 
+def _empty_after_strip_rows(series: pd.Series) -> list:
+    """Return the row positions of values that are empty once whitespace is stripped.
+
+    ``NaN``/``NA`` is *not* an empty value: missingness has its own documented
+    failure (``validate_cleaned_features``), so it is reported separately rather
+    than being conflated with the R8 case.
+    """
+    text = series.astype("string").str.strip()
+    empty = text.eq("").fillna(False).to_numpy(dtype=bool)
+    return series.index[empty].tolist()
+
+
+def _reject_empty_categories(column: str, series: pd.Series) -> None:
+    """Raise ``DataCleaningError`` (rule R8) when a value is empty after stripping.
+
+    An empty string is not a category, and filling it with a real category would
+    invent data, so it fails loudly instead.
+    """
+    rows = _empty_after_strip_rows(series)
+    if rows:
+        raise DataCleaningError(
+            f"column {column!r} has values that are empty after stripping "
+            f"surrounding whitespace at rows {rows[:10]} (rule R8); an empty "
+            "value is not a category"
+        )
+
+
 def validate_categories(frame: pd.DataFrame) -> None:
-    """Check categorical features only contain known categories (rule R6)."""
+    """Check categorical features only contain known categories (rules R6 and R8).
+
+    Pure validator: it never writes to ``frame``. Each column is checked twice,
+    on the same whitespace-stripped view that
+    :func:`normalize_categorical_features` will store: a value that is empty
+    after stripping is rejected first (rule R8, "not a category"), then any
+    remaining value outside the known domain is rejected (rule R6). Checking the
+    stripped view is what makes the validator agree with the encoder about a
+    padded known level.
+    """
     for column, allowed in KNOWN_CATEGORIES.items():
-        values = frame[column].astype("string").str.strip()
+        series = frame[column]
+        _reject_empty_categories(column, series)
+        values = series.astype("string").str.strip()
         unknown = sorted(set(values.dropna().unique()) - allowed)
         if unknown:
             raise DataCleaningError(f"column {column!r} has unknown categories: {unknown}")
@@ -436,13 +488,49 @@ def encode_target(series: pd.Series) -> pd.Series:
     return values.map(TARGET_MAP).astype("int8")
 
 
-def _clean_feature_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    """Coerce the four numeric features in place on ``frame`` and return it.
+def normalize_categorical_features(frame: pd.DataFrame) -> pd.DataFrame:
+    """Strip surrounding whitespace from the categorical features (rule R8).
 
-    ``frame`` must already be a copy owned by the caller; ``clean_frame`` and
-    ``clean_inference_frame`` both hand in a deep copy, so no user input is
-    mutated.
+    ``frame`` must be a copy the caller owns: the ``CATEGORICAL_FEATURES``
+    columns are normalised in place on that frame and the same object is
+    returned. :func:`clean_frame` and :func:`clean_inference_frame` both hand in
+    a deep copy, so no caller input is mutated.
+
+    Only columns whose dtype satisfies ``is_string_dtype`` are touched. A
+    non-string categorical column is left exactly as it is, so
+    :func:`validate_cleaned_features` still rejects it as a wrong dtype instead
+    of this function silently coercing numbers to text and weakening the
+    validator. ``.str.strip()`` preserves the column dtype (``astype("string")``
+    would relabel it, e.g. ``str`` -> ``string``), so a normalised frame stays
+    comparable to the frame it came from.
+
+    A value that is empty after stripping raises ``DataCleaningError`` (rule R8):
+    an empty string is not a category, and replacing it with a real category
+    would invent data. Nothing else is changed -- no value is imputed, no level
+    is renamed, and no statistic is computed.
     """
+    for column in CATEGORICAL_FEATURES:
+        series = frame[column]
+        if not is_string_dtype(series):
+            continue
+        _reject_empty_categories(column, series)
+        frame[column] = series.str.strip()
+    return frame
+
+
+def _clean_feature_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Normalise the categorical features and coerce the four numeric ones.
+
+    Works in place on ``frame`` and returns it; ``frame`` must already be a copy
+    owned by the caller (``clean_frame`` and ``clean_inference_frame`` both hand
+    in a deep copy, so no user input is mutated).
+
+    The 15 ``CATEGORICAL_FEATURES`` are stripped of surrounding whitespace first
+    (rule R8, :func:`normalize_categorical_features`), then the four numeric
+    features -- ``SeniorCitizen``, ``tenure``, ``MonthlyCharges`` and
+    ``TotalCharges`` -- are coerced to ``int64``/``float64``.
+    """
+    normalize_categorical_features(frame)
     frame["SeniorCitizen"] = coerce_numeric_feature(
         frame["SeniorCitizen"], "SeniorCitizen", integer=True
     )
@@ -457,9 +545,10 @@ def _clean_feature_columns(frame: pd.DataFrame) -> pd.DataFrame:
 def clean_frame(frame: pd.DataFrame) -> pd.DataFrame:
     """Clean a **training** frame: strict 21-column schema, features and target.
 
-    Applies rules R1-R7. No row is dropped: the only repaired values are the
-    ``tenure == 0`` ``TotalCharges`` blanks, which are set to ``0.0``. The input
-    frame is never mutated, and the function is idempotent.
+    Applies rules R1-R8. No row is dropped: the only repaired values are the
+    ``tenure == 0`` ``TotalCharges`` blanks, which are set to ``0.0``, plus the
+    whitespace normalisation of R8, which stores the value the input already
+    carried. The input frame is never mutated, and the function is idempotent.
     """
     validate_schema(frame)
     validate_categories(frame)
@@ -480,7 +569,10 @@ def clean_inference_frame(frame: pd.DataFrame) -> pd.DataFrame:
     accidentally treat ``customerID`` or ``Churn`` as model input.
 
     The returned frame contains exactly ``FEATURE_COLUMNS`` in the original
-    order. The input frame is never mutated.
+    order. The input frame is never mutated. Categorical values are normalised
+    (stripped) exactly as on the training path (rule R8), so a padded known level
+    cannot reach the encoder as an unknown level; a value that is empty after
+    stripping raises, because it is not a category.
     """
     validate_feature_schema(frame)
 
