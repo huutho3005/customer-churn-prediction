@@ -1,0 +1,321 @@
+# Exploratory Data Analysis — Training Split Findings (T1.4)
+
+**Scope.** All numbers below come from the **training split only**: 4,507 rows, 3,311
+retained (`Churn = No`, 73.46%) and 1,196 churned (`Churn = Yes`, 26.54%). Validation
+and test rows were never loaded. The split was created once in T1.1 and reused;
+figures and tables are in `notebooks/01_eda.ipynb`.
+
+**What this document is.** A summary of *associations* observed in one cross-sectional
+snapshot. It is not a causal analysis, and no feature was removed, transformed
+permanently, or modelled at this stage.
+
+---
+
+## 1. Correlation analysis (reviewed and completed)
+
+### 1.1 Numerical features — Pearson (linear) and Spearman (monotone)
+
+| | tenure | MonthlyCharges | TotalCharges | churn (1 = Yes) |
+| --- | --- | --- | --- | --- |
+| tenure | 1.00 | 0.26 | **0.83** | **−0.35** |
+| MonthlyCharges | 0.26 | 1.00 | 0.65 | **0.19** |
+| TotalCharges | 0.83 | 0.65 | 1.00 | **−0.20** |
+| churn (1 = Yes) | −0.35 | 0.19 | −0.20 | 1.00 |
+
+Spearman (rank) values are close: tenure ↔ TotalCharges **0.90**, tenure ↔ churn
+**−0.36**, MonthlyCharges ↔ churn 0.19, TotalCharges ↔ churn −0.23. The relationship is
+therefore monotone, not an artefact of a few extreme values.
+
+Figure: `reports/figures/numeric_correlation.png`.
+
+### 1.2 Categorical features — Cramér's V with churn (bias-corrected)
+
+| Feature | V | Reading | Feature | V | Reading |
+| --- | --- | --- | --- | --- | --- |
+| Contract | **0.412** | strong | StreamingMovies | 0.227 | moderate |
+| OnlineSecurity | 0.349 | moderate | StreamingTV | 0.226 | moderate |
+| TechSupport | 0.343 | moderate | PaperlessBilling | 0.188 | weak |
+| InternetService | 0.325 | moderate | Dependents | 0.177 | weak |
+| PaymentMethod | 0.299 | moderate | Partner | 0.154 | weak |
+| OnlineBackup | 0.293 | moderate | SeniorCitizen | 0.142 | weak |
+| DeviceProtection | 0.279 | moderate | MultipleLines | 0.039 | negligible |
+| | | | PhoneService, gender | **0.000** | negligible |
+
+### 1.3 Redundancy between features (not about churn)
+
+| Pair | Cramér's V | Why it matters |
+| --- | --- | --- |
+| PhoneService ↔ MultipleLines | **1.000** | perfectly determined; one is enough |
+| StreamingTV ↔ StreamingMovies | 0.772 | near-duplicate bundles |
+| InternetService ↔ OnlineSecurity / TechSupport | 0.725 | shared "no internet" sentinel |
+| OnlineSecurity ↔ TechSupport | 0.732 | same add-on block |
+| DeviceProtection ↔ StreamingMovies | 0.740 | same add-on block |
+
+The block of six add-on columns shares the sentinel `No internet service`, which is
+why their pairwise V sits around 0.72–0.77. This is a **feature-engineering** problem
+(see §8), not evidence that any add-on causes churn.
+
+---
+
+## 2. Five evidence-based insights
+
+### Insight 1 — Churn is concentrated in the first months of the customer lifecycle
+
+**Evidence.** Median tenure: **10 months** among churners vs **37 months** among
+retained customers (Cohen's d = −0.84, large). Churn rate by tenure quintile:
+
+| Tenure | n | Churn rate |
+| --- | --- | --- |
+| 0–6 months | 962 | **51.8%** |
+| 7–19 months | 862 | 34.2% |
+| 20–39 months | 888 | 21.7% |
+| 40–61 months | 929 | 16.8% |
+| 62–72 months | 866 | **6.2%** |
+
+Figures: `numeric_features_by_churn.png`, `numeric_binned_churn_rates.png`.
+
+**Business implication.** Roughly half of new customers leave within six months, so
+retention effort spent on long-tenured customers has a much lower expected yield than
+effort spent during onboarding. The 962 customers in the 0–6 month group represent the
+single largest actionable pool in the training data.
+
+**Retention hypotheses to test.** A structured first-90-days programme (welcome call,
+setup check-in, usage milestone nudges); a short "early renewal" incentive before month
+6; measuring time-to-first-support-ticket as an onboarding quality signal.
+
+### Insight 2 — Contract type separates churn more than any other feature
+
+**Evidence.** Month-to-month **42.7%** (n = 2,500) vs one year **11.0%** (n = 918) vs
+two year **2.6%** (n = 1,089) — a **40.1 pp** gap, the largest of any feature, and the
+highest Cramér's V with churn (0.412). Figure: `categorical_churn_account.png`.
+
+**Business implication.** Contract length is the strongest single split in the data.
+Customers on two-year contracts churn at roughly one-sixteenth the rate of
+month-to-month customers, and the two-year group is large enough (n = 1,089) that this
+is not a small-sample artefact.
+
+**Retention hypotheses to test.** Price a month-to-month premium explicitly and offer a
+migration path to annual terms; test a mid-contract "upgrade to annual" offer at month
+3–6 (where Insight 1 says risk peaks); check whether contract length is a *cause* of
+retention or a *symptom* of customers who were already committed (see §5).
+
+### Insight 3 — Churn is revenue-concentrated: higher bills and fiber plans churn more
+
+**Evidence.** Median MonthlyCharges **79.75** among churners vs **64.20** among
+retained (d = +0.45). Churn by internet type: fiber optic **42.2%** (n = 1,966), DSL
+**18.7%** (n = 1,571), no internet **7.5%** (n = 970). Churners are 26.5% of customers
+but account for **30.5%** of total monthly charges in the training split. Quarterly
+churn does **not** rise monotonically with price (9.5% → 24.8% → 28.7% → **36.8%** →
+33.0%), so the relationship flattens at the top end rather than being linear.
+
+Figures: `numeric_features_by_churn.png`, `numeric_binned_churn_rates.png`,
+`categorical_churn_account.png`.
+
+**Business implication.** Losing a churner costs more revenue than the headcount share
+suggests, and the exposure sits in the high-bill fiber segment — exactly the customers
+whose subscription is most valuable. Retention budget should be weighted by revenue,
+not by customer count.
+
+**Retention hypotheses to test.** A value review for fiber customers above ~$80/month
+(speed/feature audit vs price); proactive good-will credit or plan right-sizing before
+renewal; separating "price too high" from "service quality" complaints, which this
+dataset cannot distinguish.
+
+### Insight 4 — Customers without support/security add-ons churn far more often
+
+**Evidence.** OnlineSecurity: no **41.9%** (n = 2,241) vs yes **14.3%** (n = 1,296).
+TechSupport: no **41.7%** (n = 2,227) vs yes **14.9%** (n = 1,310). OnlineBackup 40.2%
+vs 21.3%; DeviceProtection 39.0% vs 22.4%. V = 0.35 / 0.34 / 0.29 / 0.28.
+Figure: `categorical_churn_services.png`.
+
+**Business implication.** Add-on adoption and retention move together, and the "no
+add-on" groups are large (2,000+ customers each), so this is a practical targeting
+audience rather than a niche.
+
+**Retention hypotheses to test.** Free or discounted 3-month trials of security/support
+for new customers; bundling support into fiber onboarding; using add-on adoption as an
+engagement proxy in the risk score. **Caveat:** these columns are heavily entangled with
+contract type and internet type (§5), so a trial is needed before claiming the add-on
+itself retains customers.
+
+### Insight 5 — Manual payment and paperless billing track higher churn
+
+**Evidence.** PaymentMethod: electronic check **45.1%** (n = 1,510) vs mailed check
+19.6% (n = 1,043), bank transfer 16.6% (n = 993), credit card **15.2%** (n = 961) — a
+29.9 pp gap. PaperlessBilling: yes **33.4%** (n = 2,686) vs no **16.4%** (n = 1,821).
+Figure: `categorical_churn_account.png`.
+
+**Business implication.** Electronic-check customers churn at nearly three times the
+rate of automatic-payment customers. Manual payment is either a friction point or a
+marker of low engagement — both are actionable, but for different reasons.
+
+**Retention hypotheses to test.** An autopay incentive (small recurring discount);
+detecting and fixing failed/retried payments; A/B testing whether moving a customer to
+autopay reduces churn *or* whether low-intent customers simply self-select into manual
+payment. The dataset does not record payment failures, so involuntary churn cannot be
+separated here.
+
+### What does **not** look predictive
+
+`gender` (26.9% vs 26.2%, 0.8 pp, V = 0.000), `PhoneService` (26.7% vs 25.0%, 1.7 pp,
+V = 0.000) and `MultipleLines` (28.8% vs 24.8%, 4.0 pp, V = 0.039) show essentially no
+separation. They are retained for now (no feature removal in Phase 1) but should not be
+expected to carry signal in Phase 3.
+
+---
+
+## 3. Highest-risk segments in the training split
+
+| Segment | n | Churn rate |
+| --- | --- | --- |
+| Month-to-month **and** fiber optic | 1,361 | **55.1%** |
+| Month-to-month **and** electronic check | 1,192 | **53.4%** |
+| tenure ≤ 6 months **and** month-to-month | 920 | 54.0% |
+| Fiber optic **and** no OnlineSecurity | 1,440 | 49.7% |
+| Month-to-month (overall) | 2,500 | 42.7% |
+| Two year **and** tenure > 60 months | 636 | **2.8%** |
+
+These are descriptive overlaps, not independent effects: the three high-risk segments
+share contract type and tenure, which is exactly the confounding structure described in
+§5.
+
+---
+
+## 4. Statistical reading of the evidence
+
+| Quantity | Value | Meaning |
+| --- | --- | --- |
+| Overall training churn rate | 26.54% | baseline for every comparison |
+| Majority-class baseline accuracy | 73.46% | a "predict No always" model |
+| Smallest analysed category | n = 464 (`PhoneService = No`) | no insight rests on a tiny cell |
+| 95% CI width for a rate near 50% at n ≈ 1,300 | ≈ ±2.7 pp | segment gaps under ~3 pp are noise |
+
+Churn-rate differences of a few percentage points in segments of ~1,000 customers are
+within sampling noise; the gaps used above (13–40 pp) are far larger than that. No
+multiple-comparison correction was applied across the 16 categorical features, so a
+single small difference should not be treated as established.
+
+---
+
+## 5. Potential confounders
+
+- **Tenure confounds contract, TotalCharges and add-ons.** New customers are both more
+  likely to be on month-to-month contracts and more likely to churn, and they have low
+  `TotalCharges` almost by definition. Any of these features can look predictive while
+  simply proxying "new customer".
+- **Contract confounds payment method and paperless billing.** Long-contract customers
+  disproportionately use automatic payments; part of Insight 5 may be contract, not
+  payment friction.
+- **InternetService confounds every add-on column.** The `No internet service` sentinel
+  forces six add-on features to share a 7.5% churn rate (n = 970 each), so the add-on
+  "effect" in Insight 4 partly restates "has internet at all".
+- **Price confounds fiber.** Fiber customers pay more per month; the 42.2% churn could
+  reflect price, service quality, or the customer type that chooses fiber. This dataset
+  separates none of them.
+- **Self-selection.** Contract choice, payment method and add-on uptake are customer
+  decisions, not random assignments. Comparing their groups is observational by
+  construction.
+
+---
+
+## 6. `tenure` and `TotalCharges` are strongly collinear
+
+`TotalCharges` is roughly `tenure × MonthlyCharges`: Pearson **0.83**, Spearman **0.90**
+with `tenure`. Consequences:
+
+1. **Interpretation.** `TotalCharges` looks protective (churners' median 679.95 vs
+   1,672.88), but most of that is "churners are new". The direct correlation with churn
+   is only −0.20, weaker than tenure's −0.35.
+2. **Linear models.** With both columns, coefficients become unstable and individually
+   uninterpretable (variance inflation); Logistic Regression in T3.1 could show a
+   counter-intuitive sign for one of them. Options for Phase 2: keep `tenure` and derive
+   `TotalCharges / max(tenure, 1)` (implied average price) instead of raw `TotalCharges`;
+   or keep both and check VIF; or regularize.
+3. **Tree models.** Less affected in prediction, but feature importance will be split
+   arbitrarily between the two collinear columns, which weakens T4.3 explanations.
+4. **`MonthlyCharges` is not the problem.** At 0.26 with tenure and 0.65 with
+   `TotalCharges`, it still carries distinct information.
+
+No columns were dropped: this is a documented decision for T2.2/T2.3, not a Phase 1 change.
+
+---
+
+## 7. Limitations and data quality
+
+1. **Observational, cross-sectional.** One snapshot with no time ordering, no treatment,
+   no counterfactual. Every statement here is an association; nothing identifies a cause.
+2. **Churn is a snapshot label.** No churn date, no voluntary/involuntary distinction, no
+   reason code. "Electronic check churn" may be failed payments rather than a decision to
+   leave, and the data cannot tell.
+3. **Omitted variables.** No price changes, service outages, competitor offers, complaint
+   text, or customer satisfaction. Correlation between an observed feature and churn can
+   be driven entirely by an unobserved one.
+4. **`TotalCharges` type defect.** Stored as text with blank strings. **7 of 4,507 training
+   rows (0.16%)** are invalid, all with `tenure == 0` and all retained. They are excluded
+   from `TotalCharges` statistics only; the raw column and raw file are untouched. The
+   permanent fix is T2.1.
+5. **Sentinel categories.** `No internet service` / `No phone service` are structural, not
+   "No". Treated as their own categories here; how to encode them is a T2.2 decision.
+6. **Class imbalance.** 73.5/26.5 makes accuracy misleading (baseline 73.46%); metric
+   choice is handled in T4.1.
+7. **Multiple comparisons.** 16 categorical features × several categories were inspected;
+   some small differences are expected by chance.
+8. **External validity.** IBM's sample is illustrative, not the full customer base of any
+   operator; rates should not be read as industry benchmarks.
+9. **No leakage controls needed here, but they start now.** From T2 onward all fitting
+   uses training rows only; validation and test remain untouched until T4.4.
+
+---
+
+## 8. Feature engineering hypotheses for Phase 2
+
+All of these use only information available for a row at prediction time; each must be
+tested in T2.3 and validated on the training split before being trusted.
+
+| # | Hypothesis | Formula / rule | Rationale | Risk |
+| --- | --- | --- | --- | --- |
+| 1 | Implied average price | `TotalCharges / max(tenure, 1)` | separates "pays a lot now" from "has paid a lot over time"; resolves the collinearity in §6 | needs an explicit rule for `tenure == 0` and the 7 blank rows |
+| 2 | Price drift | `MonthlyCharges − avg_price` | flags customers whose current bill is above their historical average (price increase / plan change) | sensitive to rounding and to the `tenure == 0` rule |
+| 3 | New-customer flag | `tenure ≤ 6` | Insight 1 says the risk is concentrated there; gives the model a sharp, interpretable cut | must not be tuned on validation/test |
+| 4 | Add-on count | count of `Yes` across OnlineSecurity, OnlineBackup, DeviceProtection, TechSupport, StreamingTV, StreamingMovies | turns six correlated columns into one engagement score (§1.3) | must treat `No internet service` as not-adopted, not as missing |
+| 5 | Autopay flag | `PaymentMethod` ∈ {bank transfer, credit card} → 1 | collapses a 4-level column into the actionable "manual vs automatic" contrast of Insight 5 | may proxy contract type; keep `Contract` in the model |
+| 6 | Contract risk ordinal | month-to-month = 2, one year = 1, two year = 0 | encodes the ordering Insight 2 shows without one-hot explosion | ordinal assumption is untested; compare against one-hot |
+| 7 | Support/security bundle | 1 if OnlineSecurity or TechSupport is `Yes` | targets the specific add-on block most associated with retention | confounded with internet type; evaluate with and without `InternetService` |
+| 8 | Billing friction | `PaperlessBilling == Yes` **and** manual payment | combines the two churn-linked billing signals | risk of overfitting a small interaction |
+
+Deliberately **not** proposed: dropping `gender`, `PhoneService` or `MultipleLines`
+(Phase 1 removes no features), target encoding on `Churn` (leakage risk, needs nested CV),
+and any feature built from validation/test rows.
+
+---
+
+## 9. Association is not causation
+
+The gaps in this report are conditional differences in an observational sample. For
+example, "month-to-month customers churn at 42.7%" is compatible with at least three
+stories: the contract *causes* flexibility-driven exit; customers who already intend to
+leave *choose* month-to-month; or a third factor (age, price sensitivity, household
+type) drives both. This dataset cannot separate them — there is no randomisation, no
+time ordering and no counterfactual.
+
+Practical rule for Phases 3–5: a model may use these features to **rank** who is at risk,
+and the report may say "associated with", never "causes", "reduces" or "proves". Causal
+claims would need an experiment (e.g. randomised annual-contract offer) or a causal
+design, neither of which is in scope for this project.
+
+---
+
+## 10. Reproduction
+
+```bash
+.venv/bin/python -m src.split                 # split (already persisted)
+.venv/bin/jupyter nbconvert --to notebook --execute --inplace notebooks/01_eda.ipynb
+```
+
+- Training rows only; split loaded from `data/processed/split_indices.csv`
+  (SHA-256 `e9f5e59d…61ac`), never re-created.
+- Raw data unchanged (SHA-256 `88be4b93…358a`).
+- Figures: `reports/figures/target_distribution.png`,
+  `numeric_features_by_churn.png`, `numeric_binned_churn_rates.png`,
+  `numeric_correlation.png`, `categorical_churn_demographics.png`,
+  `categorical_churn_account.png`, `categorical_churn_services.png`.
