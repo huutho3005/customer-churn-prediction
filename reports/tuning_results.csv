@@ -1,0 +1,25 @@
+family,params,n_folds,n_train_rows,selection_metric,pr_auc_mean,pr_auc_std,roc_auc_mean,roc_auc_std,rank_in_family,selected,baseline_pr_auc_mean,delta_vs_baseline,notes
+logistic_regression,C=0.01|class_weight=balanced,5,4507,pr_auc,0.661772,0.011370,0.845928,0.010210,1,True,0.661088,0.000684,selected on the same folds it was scored on; the winning CV score is optimistically biased; an unbiased estimate needs nested CV (not run here)
+logistic_regression,C=0.1|class_weight=None,5,4507,pr_auc,0.661737,0.012071,0.847272,0.009984,2,False,0.661088,0.000649,
+logistic_regression,C=0.01|class_weight=None,5,4507,pr_auc,0.661115,0.011000,0.845508,0.010306,3,False,0.661088,0.000027,
+logistic_regression,C=1.0|class_weight=None,5,4507,pr_auc,0.661088,0.012654,0.847330,0.009875,4,False,0.661088,0.000000,
+logistic_regression,C=0.1|class_weight=balanced,5,4507,pr_auc,0.660916,0.011777,0.847401,0.010047,5,False,0.661088,-0.000172,
+logistic_regression,C=10.0|class_weight=None,5,4507,pr_auc,0.660831,0.013544,0.847147,0.009769,6,False,0.661088,-0.000257,
+logistic_regression,C=1.0|class_weight=balanced,5,4507,pr_auc,0.660103,0.012482,0.847260,0.009816,7,False,0.661088,-0.000985,
+logistic_regression,C=10.0|class_weight=balanced,5,4507,pr_auc,0.659336,0.012979,0.847027,0.009861,8,False,0.661088,-0.001752,
+random_forest,n_estimators=300|max_depth=8|min_samples_leaf=1,5,4507,pr_auc,0.657037,0.018295,0.843358,0.008621,1,True,0.591990,0.065047,selected on the same folds it was scored on; the winning CV score is optimistically biased; an unbiased estimate needs nested CV (not run here)
+random_forest,n_estimators=600|max_depth=8|min_samples_leaf=1,5,4507,pr_auc,0.656515,0.018504,0.843162,0.008727,2,False,0.591990,0.064525,
+random_forest,n_estimators=300|max_depth=8|min_samples_leaf=5,5,4507,pr_auc,0.656173,0.017951,0.844341,0.008354,3,False,0.591990,0.064183,
+random_forest,n_estimators=600|max_depth=8|min_samples_leaf=5,5,4507,pr_auc,0.656060,0.018324,0.844231,0.008126,4,False,0.591990,0.064070,
+random_forest,n_estimators=300|max_depth=None|min_samples_leaf=5,5,4507,pr_auc,0.652406,0.020927,0.843161,0.007880,5,False,0.591990,0.060416,
+random_forest,n_estimators=600|max_depth=None|min_samples_leaf=5,5,4507,pr_auc,0.651580,0.021642,0.843104,0.008239,6,False,0.591990,0.059590,
+random_forest,n_estimators=600|max_depth=None|min_samples_leaf=1,5,4507,pr_auc,0.592322,0.034778,0.814206,0.008312,7,False,0.591990,0.000332,
+random_forest,n_estimators=300|max_depth=None|min_samples_leaf=1,5,4507,pr_auc,0.591990,0.034557,0.813946,0.008442,8,False,0.591990,0.000000,
+gradient_boosting,n_estimators=100|learning_rate=0.1|max_depth=2,5,4507,pr_auc,0.671890,0.017124,0.847397,0.009560,1,True,0.662451,0.009439,selected on the same folds it was scored on; the winning CV score is optimistically biased; an unbiased estimate needs nested CV (not run here)
+gradient_boosting,n_estimators=200|learning_rate=0.05|max_depth=2,5,4507,pr_auc,0.671071,0.017071,0.847189,0.009196,2,False,0.662451,0.008620,
+gradient_boosting,n_estimators=100|learning_rate=0.05|max_depth=3,5,4507,pr_auc,0.668352,0.014116,0.845186,0.009415,3,False,0.662451,0.005901,
+gradient_boosting,n_estimators=100|learning_rate=0.05|max_depth=2,5,4507,pr_auc,0.667131,0.017874,0.846605,0.009448,4,False,0.662451,0.004680,
+gradient_boosting,n_estimators=200|learning_rate=0.1|max_depth=2,5,4507,pr_auc,0.664867,0.009287,0.843527,0.009223,5,False,0.662451,0.002416,
+gradient_boosting,n_estimators=200|learning_rate=0.05|max_depth=3,5,4507,pr_auc,0.664520,0.010910,0.843133,0.009726,6,False,0.662451,0.002069,
+gradient_boosting,n_estimators=100|learning_rate=0.1|max_depth=3,5,4507,pr_auc,0.662451,0.011257,0.842236,0.009003,7,False,0.662451,0.000000,
+gradient_boosting,n_estimators=200|learning_rate=0.1|max_depth=3,5,4507,pr_auc,0.650086,0.009277,0.835917,0.008623,8,False,0.662451,-0.012365,
