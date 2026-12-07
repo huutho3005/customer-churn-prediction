@@ -65,10 +65,23 @@ Every rule above is a row-wise, domain-derived rule (or a fixed label map). No
 rule computes a statistic over the data, so cleaning cannot transfer information
 from validation/test into training. ``clean_frame`` is idempotent and produces
 the same rows whether it is applied to a whole frame or to a split of it.
+
+Leakage verification (T2.5)
+---------------------------
+:func:`verify_fit_on_train_only` is the T2.5 check that the preprocessing and
+feature steps are fitted on training rows only and merely ``transform`` the
+validation/test rows. It lives here because it needs both the split loader and
+the cleaning rules; the fitting code itself stays in :mod:`src.preprocessing`
+and never calls it. It is a *verification* entry point only: it materialises the
+validation/test frames, fits nothing on them, and computes no metric from the
+test split. No measured value is stored as a module constant and nothing here
+runs at import time, so importing this module still reads no data.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -78,15 +91,18 @@ from pandas.api.types import (
     is_integer_dtype,
     is_string_dtype,
 )
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 
 from src.split import (
     ID_COLUMN,
     INDICES_PATH,
     SPLIT_NAMES,
     TARGET,
+    describe_splits,
     get_splits,
     load_or_create_split_indices,
     load_raw,
+    verify_split_indices,
 )
 
 # --------------------------------------------------------------------------- #
@@ -524,6 +540,574 @@ def audit_cleaning(raw_frame: pd.DataFrame, cleaned_frame: pd.DataFrame) -> dict
     }
 
 
+# --------------------------------------------------------------------------- #
+# Split-level leakage verification (T2.5)
+# --------------------------------------------------------------------------- #
+
+
+def split_frames_for_verification(
+    indices_path: Path = INDICES_PATH,
+) -> dict[str, pd.DataFrame]:
+    """Return the cleaned ``train``/``validation``/``test`` frames for verification.
+
+    This is the **only** function in this module that deliberately materialises
+    the validation and test frames, and it exists for the T2.5 leakage check
+    alone. No fitting code may call it: :mod:`src.preprocessing` fits through
+    :func:`src.preprocessing.load_clean_train_frame`, which loads the training
+    rows and nothing else. Rows come from the saved split indices
+    (``data/processed/split_indices.csv``) through :func:`clean_splits`, so
+    nothing is re-split, shuffled or regenerated.
+    """
+    return clean_splits(indices_path)
+
+
+def fitted_parameters_fingerprint(preprocessor) -> dict[str, object]:
+    """Summarise every parameter a fitted ``ColumnTransformer`` learned from data.
+
+    A comparable, hashable snapshot of the learned state: for each fitted
+    sub-transformer the one-hot ``categories_`` (as a tuple of tuples) or the
+    scaler's ``mean_``/``scale_``, keyed by transformer name, plus the output
+    feature names. The iteration is generic over ``transformers_`` (no group name
+    is hardcoded), while the parameter extraction is explicit per known
+    transformer type -- ``repr()`` of a fitted object would hide the arrays and
+    cannot be compared reliably.
+
+    Two fingerprints are equal exactly when the same columns were grouped the
+    same way and every learned category level, mean and scale is identical, so
+    the comparison in :func:`verify_fit_on_train_only` can detect a single
+    validation/test row reaching the fit. A passthrough block (scikit-learn 1.9
+    materialises it as an identity ``FunctionTransformer``) is recorded by kind
+    and input columns only, because it learns nothing from the data.
+
+    A ``Pipeline`` is accepted and its ``preprocessor`` step is fingerprinted.
+    Raises :class:`DataCleaningError` when the preprocessor is unfitted or when a
+    sub-transformer type is not one this function knows how to summarise.
+    """
+    named_steps = getattr(preprocessor, "named_steps", None)
+    if named_steps is not None:
+        if "preprocessor" not in named_steps:
+            raise DataCleaningError("pipeline has no 'preprocessor' step")
+        preprocessor = named_steps["preprocessor"]
+
+    transformers = getattr(preprocessor, "transformers_", None)
+    if transformers is None:
+        raise DataCleaningError(
+            "preprocessor is not fitted; call fit_model_pipeline or "
+            "fit_preprocessor first"
+        )
+
+    fingerprint: dict[str, object] = {
+        "output_features": tuple(str(name) for name in preprocessor.get_feature_names_out()),
+    }
+    for name, transformer, columns in transformers:
+        if name == "remainder" or transformer == "drop":
+            continue
+
+        if isinstance(transformer, OneHotEncoder):
+            fingerprint[name] = {
+                "kind": "OneHotEncoder",
+                "input_columns": tuple(str(column) for column in columns),
+                "categories": tuple(
+                    tuple(str(level) for level in levels)
+                    for levels in transformer.categories_
+                ),
+            }
+        elif isinstance(transformer, StandardScaler):
+            fingerprint[name] = {
+                "kind": "StandardScaler",
+                "input_columns": tuple(str(column) for column in columns),
+                "mean": tuple(float(value) for value in np.ravel(transformer.mean_)),
+                "scale": tuple(float(value) for value in np.ravel(transformer.scale_)),
+            }
+        elif isinstance(transformer, str) and transformer == "passthrough":
+            fingerprint[name] = {
+                "kind": "passthrough",
+                "input_columns": tuple(str(column) for column in columns),
+            }
+        elif isinstance(transformer, FunctionTransformer) and transformer.func is None:
+            # scikit-learn >= 1.9 materialises ``"passthrough"`` as an identity
+            # ``FunctionTransformer``. It learns nothing from the data, so the
+            # fingerprint only records that the block is unscaled passthrough.
+            fingerprint[name] = {
+                "kind": "passthrough",
+                "input_columns": tuple(str(column) for column in columns),
+            }
+        else:
+            raise DataCleaningError(
+                "unsupported transformer type "
+                f"{type(transformer).__name__!r} in the fitted preprocessor; "
+                "extend fitted_parameters_fingerprint before relying on it"
+            )
+    return fingerprint
+
+
+def _fingerprint_digest(fingerprint: dict[str, object]) -> str:
+    """Return a stable SHA-256 over a fingerprint, for compact reporting.
+
+    The digest is derived from the fingerprint itself (sorted keys, tuples
+    serialised as arrays), so two equal fingerprints always share a digest and a
+    changed mean, scale or category level changes it. It is evidence for a
+    report, never a stored expectation.
+    """
+    payload = json.dumps(fingerprint, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _poison_split_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``frame`` with corrupted rows **and** labels.
+
+    Used only to build the negative control of :func:`verify_fit_on_train_only`:
+    if a fitting path ever consumed the validation/test rows, this corruption
+    would move the scaler means and scales by a large, unmistakable margin.
+    Categorical levels are left inside the known domain so the frame stays a
+    valid input; the numeric columns are shifted far outside the observed range.
+    """
+    poisoned = frame.copy(deep=True)
+    poisoned[TARGET] = (1 - poisoned[TARGET]).astype("int8")
+    poisoned["MonthlyCharges"] = poisoned["MonthlyCharges"] * 7.0
+    poisoned["TotalCharges"] = poisoned["TotalCharges"] * 7.0
+    poisoned["tenure"] = (poisoned["tenure"] + 500).astype("int64")
+    poisoned["SeniorCitizen"] = 1 - poisoned["SeniorCitizen"]
+    return poisoned
+
+
+def _continuous_shifts(
+    baseline: dict[str, object], other: dict[str, object]
+) -> tuple[float, float]:
+    """Return ``(max |Δmean|, max |Δscale|)`` between two continuous fingerprint blocks."""
+    baseline_mean = baseline["mean"]
+    baseline_scale = baseline["scale"]
+    other_mean = other["mean"]
+    other_scale = other["scale"]
+    return (
+        max(abs(left - right) for left, right in zip(baseline_mean, other_mean)),
+        max(abs(left - right) for left, right in zip(baseline_scale, other_scale)),
+    )
+
+
+def verify_fit_on_train_only(
+    indices_path: Path = INDICES_PATH,
+) -> dict[str, object]:
+    """Verify that the pipeline is fitted on training rows only (T2.5).
+
+    Method
+    ------
+    Everything below is measured on the saved T1.1 split; no measured value is
+    frozen in this module and nothing runs at import time.
+
+    1. **Fit on training rows only.** The canonical pipeline
+       (``clean -> features -> preprocessor``) is fitted on the training
+       features and its learned state is summarised by
+       :func:`fitted_parameters_fingerprint`.
+    2. **The other splits cannot reach the fit.** The validation and test frames
+       are materialised and then corrupted (every label flipped, the billing
+       columns and ``tenure`` shifted far outside their observed range,
+       ``SeniorCitizen`` flipped). The canonical training-only entry point is
+       refitted after that corruption and the fingerprint must be identical: no
+       validation/test row or label moved a scaler mean, a scale or a category
+       vocabulary.
+    3. **Labels cannot reach the fit either.** The same training features are
+       refitted with every *training* label flipped. A ``Pipeline`` hands ``y``
+       to every step, but :class:`src.preprocessing.CleaningTransformer`,
+       :class:`src.features.EngineeredFeatureTransformer` and the
+       ``ColumnTransformer`` learn from ``X`` only, so the fingerprint must be
+       unchanged. Corrupting the appended rows' labels is therefore doubly
+       irrelevant.
+    4. **Transform path.** Validation and test rows are only passed to
+       ``transform``. Their matrices have the expected row counts, pass
+       :func:`src.preprocessing.check_transformed`, and the train-fitted
+       fingerprint is unchanged afterwards (a transform can never refit).
+    5. **The training-only loader agrees.** A pipeline fitted through
+       :func:`src.preprocessing.load_clean_train_frame` -- a path that never
+       materialises the other splits -- has the same fingerprint, so loading the
+       whole split first influenced nothing.
+    6. **Split re-confirmation.** ``verify_split_indices`` is run on the saved
+       indices, and per-split rows, shares and churn rates are measured from
+       ``describe_splits`` (raw frame) and from the cleaned ``TARGET`` labels.
+    7. **Model input.** The recorded billing decision is checked against the
+       fitted feature names: the dropped billing columns must be absent, so the
+       verification describes the actual 47-column model matrix.
+
+    Sensitivity of the comparison
+    -----------------------------
+    A comparison that could never fail would prove nothing, so the same
+    fingerprint is *also* taken from a literal fit over the concatenation of all
+    three (corrupted) splits, where it **must** differ. That is precisely why
+    part 2 does not assert equality after refitting on the concatenated frame: a
+    ``StandardScaler`` fitted on training+validation+test rows necessarily has a
+    different mean from one fitted on the training rows alone, so such an
+    assertion would be false rather than a leakage check. The same measurement is
+    repeated on the *uncorrupted* concatenation -- the frame a naive "append the
+    rows, expect the same scaler" check would refit -- and it differs as well, by
+    a smaller but still non-zero margin. Both shifts are returned as evidence
+    that the detector is not blind.
+
+    Scope and limits
+    ----------------
+    The test split is used **only** as a ``transform`` input and as the negative
+    control's corrupted rows for this structural check: no metric, feature
+    selection, tuning or threshold choice is computed from it. This proves that
+    the fitted *parameters* are unaffected by the other splits. It does **not**
+    prove that the split is time-based or that a feature predates churn: the
+    dataset is a cross-sectional snapshot and temporal validity remains
+    unestablished (``reports/eda.md`` section 7).
+
+    Raises ``AssertionError`` on any violation and returns a dict of the measured
+    evidence.
+    """
+    # Local import: ``src.preprocessing`` imports this module, so a module-level
+    # import here would be circular.
+    from src.preprocessing import (
+        BILLING_BLOCK,
+        SELECTED_BILLING_COLUMNS,
+        build_model_pipeline,
+        check_transformed,
+        fit_model_pipeline,
+        load_clean_train_frame,
+        model_feature_names,
+        transform_pipeline_features,
+    )
+
+    frames = split_frames_for_verification(indices_path)
+    features: dict[str, pd.DataFrame] = {}
+    targets: dict[str, pd.Series] = {}
+    for name in SPLIT_NAMES:
+        split_features, split_target, _ = split_features_target(frames[name])
+        features[name] = split_features
+        targets[name] = split_target
+
+    # 1. Fit on the training rows only.
+    train_pipeline = build_model_pipeline()
+    train_pipeline.fit(features["train"], targets["train"])
+    train_preprocessor = train_pipeline.named_steps["preprocessor"]
+    train_fingerprint = fitted_parameters_fingerprint(train_preprocessor)
+    train_matrix = transform_pipeline_features(train_pipeline, features["train"])
+    check_transformed(train_matrix, train_preprocessor, n_rows=len(features["train"]))
+
+    # 2. Corrupt the other splits, then refit through the training-only entry
+    #    point. The fingerprints must be identical.
+    poisoned = {
+        name: _poison_split_frame(frames[name]) for name in ("validation", "test")
+    }
+    for name, poisoned_frame in poisoned.items():
+        assert not poisoned_frame.equals(frames[name]), (
+            f"poisoning {name} changed nothing, so the negative control is vacuous"
+        )
+
+    refitted_pipeline, _, _ = fit_model_pipeline(frames["train"])
+    refitted_fingerprint = fitted_parameters_fingerprint(refitted_pipeline)
+    train_only_fits_equal = refitted_fingerprint == train_fingerprint
+    assert train_only_fits_equal, (
+        "refitting on the training frame after corrupting the validation/test "
+        "frames changed the fitted parameters"
+    )
+
+    # 3. Labels must not reach the fit at all.
+    label_flipped_pipeline = build_model_pipeline()
+    label_flipped_pipeline.fit(
+        features["train"], (1 - targets["train"]).astype("int8")
+    )
+    label_flipped_fingerprint = fitted_parameters_fingerprint(label_flipped_pipeline)
+    label_flip_fits_equal = label_flipped_fingerprint == train_fingerprint
+    assert label_flip_fits_equal, (
+        "flipping the training labels changed the fitted preprocessing parameters; "
+        "the preprocessing steps must ignore y"
+    )
+
+    # 4. Transform-only path for validation/test.
+    before_transform = fitted_parameters_fingerprint(train_preprocessor)
+    transformed_rows: dict[str, int] = {}
+    transformed_widths: dict[str, int] = {}
+    for name in ("validation", "test"):
+        matrix = transform_pipeline_features(train_pipeline, features[name])
+        check_transformed(matrix, train_preprocessor, n_rows=len(features[name]))
+        transformed_rows[name] = int(matrix.shape[0])
+        transformed_widths[name] = int(matrix.shape[1])
+    after_transform = fitted_parameters_fingerprint(train_preprocessor)
+    transform_preserves_fingerprint = before_transform == after_transform
+    assert transform_preserves_fingerprint, (
+        "transforming validation/test rows changed the train-fitted parameters"
+    )
+    assert set(transformed_widths.values()) == {train_matrix.shape[1]}, (
+        "validation/test matrices have a different width from the training matrix"
+    )
+
+    # 5. The training-only loader must agree with the full-split load.
+    isolated_pipeline, _, _ = fit_model_pipeline(load_clean_train_frame(indices_path))
+    isolated_fingerprint = fitted_parameters_fingerprint(isolated_pipeline)
+    isolated_fits_equal = isolated_fingerprint == train_fingerprint
+    assert isolated_fits_equal, (
+        "the pipeline fitted through load_clean_train_frame differs from the one "
+        "fitted on the training frame taken from the loaded split"
+    )
+
+    # Sensitivity: a literal fit over all three (corrupted) splits must move the
+    # parameters, otherwise the equality assertions above would be unfalsifiable.
+    poisoned_features: dict[str, pd.DataFrame] = {}
+    poisoned_targets: dict[str, pd.Series] = {}
+    for name, poisoned_frame in poisoned.items():
+        poisoned_features[name], poisoned_targets[name], _ = split_features_target(
+            poisoned_frame
+        )
+
+    combined_features = pd.concat(
+        [features["train"], poisoned_features["validation"], poisoned_features["test"]],
+        ignore_index=True,
+    )
+    combined_targets = pd.concat(
+        [targets["train"], poisoned_targets["validation"], poisoned_targets["test"]],
+        ignore_index=True,
+    )
+    all_splits_pipeline = build_model_pipeline()
+    all_splits_pipeline.fit(combined_features, combined_targets)
+    all_splits_fingerprint = fitted_parameters_fingerprint(all_splits_pipeline)
+    all_splits_fit_differs = all_splits_fingerprint != train_fingerprint
+    assert all_splits_fit_differs, (
+        "fitting on the concatenation of all splits produced the same parameters as "
+        "fitting on the training rows alone; the fingerprint comparison is blind and "
+        "cannot detect a leak"
+    )
+    train_continuous = train_fingerprint["continuous"]
+    all_continuous = all_splits_fingerprint["continuous"]
+    assert isinstance(train_continuous, dict) and isinstance(all_continuous, dict)
+    mean_shift, scale_shift = _continuous_shifts(train_continuous, all_continuous)
+
+    # The same comparison on the *uncorrupted* concatenation, which is what a
+    # naive "append the rows and expect the same scaler" check would refit. It
+    # must differ too: a mean over 7,043 rows is not a mean over 4,507 rows.
+    plain_combined_features = pd.concat(
+        [features[name] for name in SPLIT_NAMES], ignore_index=True
+    )
+    plain_combined_targets = pd.concat(
+        [targets[name] for name in SPLIT_NAMES], ignore_index=True
+    )
+    plain_pipeline = build_model_pipeline()
+    plain_pipeline.fit(plain_combined_features, plain_combined_targets)
+    plain_fingerprint = fitted_parameters_fingerprint(plain_pipeline)
+    plain_all_splits_fit_differs = plain_fingerprint != train_fingerprint
+    assert plain_all_splits_fit_differs, (
+        "an uncorrupted fit over all splits did not change the fitted parameters; "
+        "the fingerprint is not reading the scaler statistics"
+    )
+    plain_continuous = plain_fingerprint["continuous"]
+    assert isinstance(plain_continuous, dict)
+    plain_mean_shift, plain_scale_shift = _continuous_shifts(
+        train_continuous, plain_continuous
+    )
+
+    # 6. Split re-confirmation from the saved indices.
+    raw = load_raw()
+    indices = load_or_create_split_indices(raw, indices_path)
+    verify_split_indices(raw, indices)
+    summary = describe_splits(raw, indices).set_index("split")
+
+    rows_per_split: dict[str, int] = {}
+    shares_per_split: dict[str, float] = {}
+    churn_yes_per_split: dict[str, int] = {}
+    churn_rates_per_split: dict[str, float] = {}
+    for name in SPLIT_NAMES:
+        row = summary.loc[name]
+        cleaned_rate = float(targets[name].mean())
+        rows_per_split[name] = int(row["n_rows"])
+        shares_per_split[name] = float(row["share_of_data"])
+        churn_yes_per_split[name] = int(row["churn_yes"])
+        churn_rates_per_split[name] = float(row["churn_rate"])
+        assert rows_per_split[name] == len(frames[name]), (
+            f"{name}: describe_splits and the cleaned frame disagree on the row count"
+        )
+        assert abs(churn_rates_per_split[name] - cleaned_rate) <= 1e-12, (
+            f"{name}: raw label rate {churn_rates_per_split[name]:.6f} differs from "
+            f"the cleaned target rate {cleaned_rate:.6f}"
+        )
+    assert sum(rows_per_split.values()) == len(raw), "splits do not cover the dataset"
+
+    # 7. The recorded billing decision must be visible in the model matrix.
+    model_names = model_feature_names(train_pipeline)
+    excluded_billing_columns = tuple(
+        column for column in BILLING_BLOCK if column not in SELECTED_BILLING_COLUMNS
+    )
+    for column in excluded_billing_columns:
+        assert not any(name.endswith(f"__{column}") for name in model_names), (
+            f"billing column {column!r} was expected to be dropped by the recorded "
+            "decision but appears in the model matrix"
+        )
+    billing_columns_excluded = not [
+        column
+        for column in excluded_billing_columns
+        if any(name.endswith(f"__{column}") for name in model_names)
+    ]
+    assert model_names[: len(SELECTED_BILLING_COLUMNS)] == [
+        f"continuous__{column}" for column in SELECTED_BILLING_COLUMNS
+    ], "the scaled block is not the recorded billing selection"
+
+    # The matrix width must be exactly the sum of the widths the groups learned,
+    # so the reported column count cannot drift from the fitted state.
+    nominal_width = sum(
+        len(levels) for levels in train_fingerprint["nominal"]["categories"]
+    )
+    expected_width = (
+        len(train_fingerprint["continuous"]["input_columns"])
+        + len(train_fingerprint["binary"]["input_columns"])
+        + nominal_width
+    )
+    assert train_matrix.shape[1] == expected_width, (
+        f"model matrix has {train_matrix.shape[1]} columns but the fitted groups "
+        f"account for {expected_width}"
+    )
+
+    return {
+        "split_integrity_ok": True,
+        "rows_total": int(len(raw)),
+        "rows_per_split": rows_per_split,
+        "shares_per_split": shares_per_split,
+        "churn_yes_per_split": churn_yes_per_split,
+        "churn_rates_per_split": churn_rates_per_split,
+        "train_rows_fitted": int(len(features["train"])),
+        "appended_rows": int(len(frames["validation"]) + len(frames["test"])),
+        "validation_matrix_rows": transformed_rows["validation"],
+        "test_matrix_rows": transformed_rows["test"],
+        "model_matrix_columns": int(train_matrix.shape[1]),
+        "selected_billing_columns": tuple(SELECTED_BILLING_COLUMNS),
+        "excluded_billing_columns": excluded_billing_columns,
+        "billing_columns_excluded": bool(billing_columns_excluded),
+        "train_fit_fingerprint_sha256": _fingerprint_digest(train_fingerprint),
+        "refitted_fit_fingerprint_sha256": _fingerprint_digest(refitted_fingerprint),
+        "isolated_train_fit_fingerprint_sha256": _fingerprint_digest(isolated_fingerprint),
+        "label_flipped_fit_fingerprint_sha256": _fingerprint_digest(
+            label_flipped_fingerprint
+        ),
+        "all_splits_fit_fingerprint_sha256": _fingerprint_digest(all_splits_fingerprint),
+        "plain_all_splits_fit_fingerprint_sha256": _fingerprint_digest(plain_fingerprint),
+        "train_only_fits_equal": bool(train_only_fits_equal),
+        "label_flip_fits_equal": bool(label_flip_fits_equal),
+        "isolated_train_fit_equal": bool(isolated_fits_equal),
+        "transform_preserves_fingerprint": bool(transform_preserves_fingerprint),
+        "all_splits_fit_differs": bool(all_splits_fit_differs),
+        "plain_all_splits_fit_differs": bool(plain_all_splits_fit_differs),
+        "all_splits_max_abs_mean_shift": float(mean_shift),
+        "all_splits_max_abs_scale_shift": float(scale_shift),
+        "plain_all_splits_max_abs_mean_shift": float(plain_mean_shift),
+        "plain_all_splits_max_abs_scale_shift": float(plain_scale_shift),
+    }
+
+
+def describe_leakage_verification(
+    evidence: dict[str, object] | None = None,
+    indices_path: Path = INDICES_PATH,
+) -> pd.DataFrame:
+    """Return a ``check``/``result``/``detail`` table for the T2.5 verification.
+
+    ``evidence`` is the dict returned by :func:`verify_fit_on_train_only`; when it
+    is omitted the verification is run first. Every value shown is measured on
+    this snapshot, so the table can be quoted in ``reports/split_summary.md``
+    without freezing a statistic in code. ``result`` is derived from the measured
+    flags, never hardcoded.
+    """
+    if evidence is None:
+        evidence = verify_fit_on_train_only(indices_path)
+
+    rows_per_split = evidence["rows_per_split"]
+    shares_per_split = evidence["shares_per_split"]
+    churn_rates_per_split = evidence["churn_rates_per_split"]
+    churn_yes_per_split = evidence["churn_yes_per_split"]
+    assert isinstance(rows_per_split, dict)
+    assert isinstance(shares_per_split, dict)
+    assert isinstance(churn_rates_per_split, dict)
+    assert isinstance(churn_yes_per_split, dict)
+
+    def _per_split(values: dict, formatter) -> str:
+        return " / ".join(formatter(values[name]) for name in SPLIT_NAMES)
+
+    records: list[dict[str, object]] = []
+
+    def add(check: str, passed: bool, detail: str) -> None:
+        records.append(
+            {"check": check, "result": "PASS" if passed else "FAIL", "detail": detail}
+        )
+
+    add(
+        "split integrity (verify_split_indices)",
+        bool(evidence["split_integrity_ok"]),
+        "saved indices re-verified; no re-split, no shuffle",
+    )
+    add(
+        "rows per split (train / validation / test)",
+        sum(rows_per_split.values()) == evidence["rows_total"],
+        _per_split(rows_per_split, lambda value: f"{value:,}")
+        + f" (total {int(evidence['rows_total']):,})",
+    )
+    add(
+        "share of data per split",
+        abs(sum(shares_per_split.values()) - 1.0) <= 1e-9,
+        _per_split(shares_per_split, lambda value: f"{value:.4f}"),
+    )
+    add(
+        "churn rate per split",
+        max(churn_rates_per_split.values()) - min(churn_rates_per_split.values()) <= 0.01,
+        _per_split(
+            churn_rates_per_split,
+            lambda value: f"{value * 100:.2f}%",
+        )
+        + " (churn = Yes: "
+        + _per_split(churn_yes_per_split, lambda value: f"{value:,}")
+        + ")",
+    )
+    add(
+        "train-only fit vs refit after corrupting validation/test",
+        bool(evidence["train_only_fits_equal"]),
+        "identical fitted-parameter fingerprint "
+        f"(sha256 {str(evidence['train_fit_fingerprint_sha256'])[:12]}...); "
+        f"{int(evidence['train_rows_fitted']):,} training rows fitted",
+    )
+    add(
+        "training labels do not influence the fit",
+        bool(evidence["label_flip_fits_equal"]),
+        "flipping every training label leaves the fingerprint unchanged "
+        "(preprocessing learns from X only)",
+    )
+    add(
+        "train-only loader agrees with the full-split load",
+        bool(evidence["isolated_train_fit_equal"]),
+        "load_clean_train_frame() fit has the same fingerprint",
+    )
+    add(
+        "transform of validation/test changes no fitted parameter",
+        bool(evidence["transform_preserves_fingerprint"]),
+        f"{int(evidence['validation_matrix_rows']):,} validation rows and "
+        f"{int(evidence['test_matrix_rows']):,} test rows transformed as input only",
+    )
+    add(
+        "fingerprint comparison is sensitive (negative control)",
+        bool(evidence["all_splits_fit_differs"]),
+        "a literal fit on all three corrupted splits moves the parameters by "
+        f"max |Δmean| = {float(evidence['all_splits_max_abs_mean_shift']):.6f}, "
+        f"max |Δscale| = {float(evidence['all_splits_max_abs_scale_shift']):.6f}",
+    )
+    add(
+        "an uncorrupted all-splits fit also moves the parameters",
+        bool(evidence["plain_all_splits_fit_differs"]),
+        "why equality is asserted on the fitting path: appending the plain rows "
+        f"shifts max |Δmean| by {float(evidence['plain_all_splits_max_abs_mean_shift']):.6f} "
+        f"and max |Δscale| by {float(evidence['plain_all_splits_max_abs_scale_shift']):.6f}",
+    )
+    excluded_billing = evidence["excluded_billing_columns"]
+    assert isinstance(excluded_billing, tuple)
+    excluded_detail = (
+        "dropped by the recorded decision: "
+        + ", ".join(str(column) for column in excluded_billing)
+        if excluded_billing
+        else "no billing column is dropped by the recorded decision"
+    )
+    add(
+        "billing columns excluded from the model matrix",
+        bool(evidence["billing_columns_excluded"]),
+        excluded_detail
+        + f"; model input width {int(evidence['model_matrix_columns'])}",
+    )
+
+    return pd.DataFrame(records, columns=["check", "result", "detail"])
+
+
 def main() -> None:
     """Clean the dataset through the saved split and print an audit summary."""
     raw = load_raw()
@@ -555,6 +1139,13 @@ def main() -> None:
           f"{scoring_clean.shape[1]}")
     print(f"  TotalCharges: {scoring_clean['TotalCharges'].iloc[0]} "
           f"({scoring_clean['TotalCharges'].dtype})")
+
+    print("\nleakage verification (T2.5, saved split)")
+    table = describe_leakage_verification()
+    for row in table.itertuples(index=False):
+        print(f"  [{row.result}] {row.check}: {row.detail}")
+    print(f"  result: {'PASS' if (table['result'] == 'PASS').all() else 'FAIL'}"
+          f" ({len(table)} checks)")
 
 
 if __name__ == "__main__":

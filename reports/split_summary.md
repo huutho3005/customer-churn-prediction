@@ -93,12 +93,124 @@ byte-identical — the SHA-256 above is the check that a regenerated split is th
 same split. Later phases must never call `train_test_split` on the full dataset
 again.
 
+## Leakage verification (T2.5)
+
+**Retrospective classification only.** This section verifies a structural property
+of the code on one static snapshot. It makes no temporal or prospective claim: the
+dataset carries no timestamps, so nothing here shows that a feature predates
+churn (see `reports/eda.md` §7).
+
+### What was verified
+
+The canonical pipeline `clean → features → preprocessor` (T2.4) is fitted on the
+training rows of the T1.1 split and only `transform`ed on validation/test. The
+evidence is produced by `src/data.py::verify_fit_on_train_only` (returned dict),
+rendered by `describe_leakage_verification` (check table), printed by
+`.venv/bin/python -m src.data`, and asserted by `tests/test_leakage.py`
+(25 tests).
+
+### Method
+
+1. Fit the pipeline on the 4,507 training rows and take a **fitted-parameter
+   fingerprint** (`fitted_parameters_fingerprint`): every one-hot `categories_`
+   tuple, every `StandardScaler` `mean_`/`scale_`, the group → column mapping and
+   the 47 output feature names.
+2. Load validation and test, then **corrupt them**: flip every label, multiply
+   `MonthlyCharges`/`TotalCharges` by 7, add 500 to `tenure`, flip
+   `SeniorCitizen`. Refit through the canonical training-only entry point. The
+   fingerprint is identical, so no validation/test row or label moved a scaler
+   mean, a scaler scale or a category vocabulary.
+3. Refit the same training features with **every training label flipped**. The
+   fingerprint is again identical: a `Pipeline` hands `y` to each step, but
+   `CleaningTransformer`, `EngineeredFeatureTransformer` and the
+   `ColumnTransformer` learn from `X` only.
+4. Transform validation/test with the train-fitted pipeline: the fingerprint is
+   unchanged before and after, and `check_transformed` passes for 1,127 and
+   1,409 rows at 47 columns.
+5. Fit through `load_clean_train_frame()` — a path that never materialises the
+   other splits — and confirm the same fingerprint, so loading the whole split
+   first influenced nothing.
+6. **Sensitivity (negative control).** A literal fit over the concatenation of
+   all three corrupted splits must move the parameters. It does: max
+   |Δmean| = 180.111637, max |Δscale| = 216.708939, fingerprint `ef3e982e…0a0d`.
+   That is what a leaky implementation would do, and it proves the equality
+   assertions above can fail.
+7. The same measurement on the **uncorrupted** concatenation — the frame a naive
+   "append the rows and expect the same scaler" check would refit — also moves
+   them, by max |Δmean| = 0.074721 and max |Δscale| = 0.096256.
+
+The equality is asserted on the fitting **path**, not on a literal concatenated
+refit: a `StandardScaler` fitted on 7,043 rows necessarily has a different mean
+from one fitted on 4,507 training rows (step 7 measures that difference; step 6
+measures it with corrupted rows). Asserting equality after such a refit would
+assert something false instead of detecting a leak, so the leak detector is the
+negative control.
+
+| Fitting frame | Fingerprint (SHA-256) | Equal to the train-only fit? |
+| --- | --- | --- |
+| training rows, canonical entry point | `60d6a276…650a` | — |
+| training rows, validation/test corrupted in memory | `60d6a276…650a` | yes |
+| training rows via `load_clean_train_frame()` | `60d6a276…650a` | yes |
+| training features, all labels flipped | `60d6a276…650a` | yes |
+| train + corrupted validation + test | `ef3e982e…0a0d` | **no** (negative control) |
+| train + validation + test, uncorrupted | `8bac68f7…6f03` | **no** (why the check is on the fit path) |
+
+### Split re-confirmation (measured on this run)
+
+| Split | Rows | Share | Churn = Yes | Churn rate |
+| --- | --- | --- | --- | --- |
+| train | 4,507 | 0.6399 (63.99%) | 1,196 | 26.54% |
+| validation | 1,127 | 0.1600 (16.00%) | 299 | 26.53% |
+| test | 1,409 | 0.2001 (20.01%) | 374 | 26.54% |
+| **total** | **7,043** | **1.0000** | **1,869** | **26.54%** |
+
+`verify_split_indices` passes on the saved indices (unique, in range, complete,
+pairwise disjoint, proportions and stratified rates within tolerance), and the
+churn rate recomputed from the cleaned `TARGET` labels matches the raw label rate
+in every split to within 1e-12. No value above is stored in `src/`; the tests
+compare the measured numbers with the PLAN table.
+
+### Model input under the recorded decision
+
+- Scaled block (`SELECTED_BILLING_COLUMNS`): `tenure`, `MonthlyCharges`.
+- Dropped by `remainder="drop"`: `TotalCharges`, `implied_avg_price` — verified
+  absent from the 47 output feature names, so the verification reflects the
+  actual model input.
+- Width 47 = 2 scaled + 4 unscaled (`SeniorCitizen`, `new_customer_flag`,
+  `autopay_flag`, `addon_count`) + 41 one-hot levels.
+
+### Scope of the test split
+
+The test split was used **only** as a `transform` input, plus as the deliberately
+corrupted rows of the single negative-control fit whose parameters are compared
+for *difference* and then discarded. That fit yields no metric, no model and no
+selection: no feature, hyperparameter or threshold was chosen from it, and
+nothing fitted on test rows is retained. Its aggregate churn rate is re-measured
+only to re-confirm stratification (already recorded in T1.1) — an aggregate class
+balance, never a feature–target relationship. The split remains reserved for the
+single evaluation in T4.4.
+
+### Limits
+
+- This proves that the fitted **parameters** are a function of the training rows
+  only. It does **not** prove that the split is time-based or that a feature
+  predates churn: the dataset is a cross-sectional snapshot and temporal validity
+  remains unestablished (`reports/eda.md` §7).
+- The fingerprint covers *learned* state. The two stateless steps
+  (`CleaningTransformer`, `EngineeredFeatureTransformer`) learn nothing, so their
+  freedom from leakage is argued from the row-wise rules (T2.1/T2.3) and guarded
+  structurally — the tests also assert by AST that no fitting function calls a
+  split loader.
+- The negative control shows the comparison is sensitive to a large distribution
+  change. The equality assertions themselves compare the learned state exactly,
+  so any row that reached a fit would change the fingerprint.
+
 ## Rules carried forward
 
 - The **test split is reserved**: it was created here but not examined for any
   feature–target relationship. It is evaluated once, in T4.4.
 - All preprocessing is fitted on `train` only and merely applied to
-  `validation`/`test` (T2.5 verifies this).
+  `validation`/`test` (verified in T2.5 — see "Leakage verification" above).
 - Model selection, class-imbalance handling, tuning, and threshold choice use
   `train` (+ `validation` / CV), never `test`.
 - `data/raw/` remains immutable; no derived file overwrites it.
