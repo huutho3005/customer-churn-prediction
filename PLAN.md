@@ -3,8 +3,8 @@
 **Objectives:** Learn practical ML, build a professional GitHub portfolio, and understand key implementation decisions.
 **Stack:** Python, Pandas, NumPy, Matplotlib, Seaborn, scikit-learn, Jupyter, Joblib; optional Streamlit.
 **Dataset:** Telco Customer Churn (IBM sample data; licensing is ambiguous — see `reports/data_source.md`).
-**Progress:** 3/25 tasks complete · `[ ]` pending, `[x]` complete.
-**Current phase:** Phase 0 — Project Setup · **Next task:** T1.1.
+**Progress:** 4/25 tasks complete · `[ ]` pending, `[x]` complete.
+**Current phase:** Phase 1 — Exploratory Data Analysis · **Next task:** T1.2.
 
 ## Working rules
 
@@ -16,6 +16,21 @@
 - **Task owner** is DeepSeek Pro or Flash. Use **Opus** for architecture and critical reviews, not routine task execution.
 - Dependencies are declared in `requirements.txt` and installed in `.venv` (git-ignored). Review this plan at session start and update it after each completed task.
 
+## Data split (defined once in T1.1 — reused by every later task)
+
+The split is fixed and must not be re-created. Source: `data/raw/WA_Fn-UseC_-Telco-Customer-Churn.csv` (7,043 rows), stratified on `Churn`, `random_state=42`. Test = 20% of the dataset; validation = 20% of the training portion.
+
+| Split | Rows | Share | Churn = Yes | Churn rate |
+| --- | --- | --- | --- | --- |
+| train | 4,507 | 64.0% | 1,196 | 26.54% |
+| validation | 1,127 | 16.0% | 299 | 26.53% |
+| test | 1,409 | 20.0% | 374 | 26.54% |
+| total | 7,043 | 100% | 1,869 | 26.54% |
+
+- **Artifact:** `data/processed/split_indices.csv` (`row_index`, `customerID`, `split`), SHA-256 `e9f5e59d81d4a6d63b675c12a41b23cf1160e08e71200950b69688212d4261ac`. The file is git-ignored (derived data); regenerating it with `.venv/bin/python -m src.split` reproduces byte-identical content, and the hash above verifies that.
+- **How later tasks consume it:** `from src.split import load_raw, load_or_create_split_indices, get_splits` → `get_splits(frame, indices)` returns `(train, validation, test)`. `load_or_create_split_indices` loads the persisted split and only regenerates it when the file is absent.
+- **Prohibited:** calling `train_test_split` on the full dataset again, re-splitting with other ratios/seeds, or shuffling rows between splits. Derived datasets must preserve row order or carry `customerID` forward, because `row_index` is positional.
+
 ## Phase 0: Project Setup
 
 - [x] **T0.1 Initialize repository and directory structure** — Owner: **Flash**. Depends: —. **Accept:** required project directories and baseline docs exist; `requirements.txt` lists the stack and matches the installed environment; no secrets staged; git status verified. **Outputs:** `README.md`, `.gitignore`, `requirements.txt`, `data/{raw,processed}/`, `notebooks/`, `src/`, `tests/`, `reports/`, `models/`.
@@ -24,14 +39,14 @@
 
 ## Phase 1: Exploratory Data Analysis
 
-- [ ] **T1.1 Split data and inspect dataset quality and structure** — Owner: **DeepSeek Pro**. Depends: T0.2. **Accept:** stratified train/validation/test split created *first*, with `random_state=42` and persisted indices; proportions and target ratios per split recorded; then shape, schema, types, missing values, duplicates, and suspicious values documented. No target-related analysis before the split exists. **Outputs:** `notebooks/01_eda.ipynb`, `reports/split_summary.md`.
-- [ ] **T1.2 Analyze target distribution** — Owner: **Flash**. Depends: T1.1. **Accept:** churn counts, percentages, and class balance plot reported for the **training split only**. **Output:** `reports/figures/target_distribution.png`.
-- [ ] **T1.3 Analyze features and churn relationships** — Owner: **DeepSeek Pro**. Depends: T1.1, T1.2. **Accept:** analyze every feature with suitable summaries/plots using the **training split only**; distinguish association from causation. **Outputs:** `notebooks/01_eda.ipynb`, `reports/figures/`.
+- [x] **T1.1 Split data and inspect dataset quality and structure** — Owner: **DeepSeek Pro**. Depends: T0.2. **Accept:** stratified train/validation/test split created *first*, with `random_state=42` and persisted indices; proportions and target ratios per split recorded; then shape, schema, types, missing values, duplicates, and suspicious values documented. No target-related analysis before the split exists. **Outputs:** `notebooks/01_eda.ipynb`, `reports/split_summary.md`. **Verified:** 80/20 train/test then 20% validation carved from the training portion → 4,507 / 1,127 / 1,409 rows (64.0% / 16.0% / 20.0%), churn rate 26.5% in every split; indices persisted to `data/processed/split_indices.csv` (SHA-256 `e9f5e59d…61ac`, regeneration byte-identical) and reused via `src/split.py::load_or_create_split_indices`; pairwise overlaps 0, coverage exact, determinism and raw hash confirmed by `tests/test_split.py` (8 passed); 7,043 × 21, no NaN/duplicates/constant columns, 11 blank `TotalCharges` (all `tenure == 0`) documented and deferred to T2.1; test set never inspected for feature–target relationships. Split spec recorded under "Data split".
+- [ ] **T1.2 Analyze target distribution** — Owner: **Flash**. Depends: T1.1. **Accept:** churn counts, percentages, and class balance plot reported for the **training split only**, loaded from the saved split indices (`src.split.get_splits`). **Output:** `reports/figures/target_distribution.png`.
+- [ ] **T1.3 Analyze features and churn relationships** — Owner: **DeepSeek Pro**. Depends: T1.1, T1.2. **Accept:** analyze every feature with suitable summaries/plots using the **training split only** from the saved split indices; distinguish association from causation. **Outputs:** `notebooks/01_eda.ipynb`, `reports/figures/`.
 - [ ] **T1.4 Document five key insights** — Owner: **Flash**. Depends: T1.2, T1.3. **Accept:** exactly five data-supported insights from the training split, with evidence and implications. **Output:** `reports/eda_insights.md`.
 
 ## Phase 2: Preprocessing and Feature Engineering
 
-- [ ] **T2.1 Clean data and fix data types** — Owner: **DeepSeek Pro**. Depends: T1.1. **Accept:** documented cleaning rules; valid types; no unexplained missing/invalid values. **Output:** `src/data.py`.
+- [ ] **T2.1 Clean data and fix data types** — Owner: **DeepSeek Pro**. Depends: T1.1. **Accept:** documented cleaning rules; valid types; no unexplained missing/invalid values; rows selected from the saved split indices, never re-split. **Output:** `src/data.py`.
 - [ ] **T2.2 Define categorical and numerical transformations** — Owner: **Flash**. Depends: T2.1. **Accept:** each feature assigned to a documented transformation; unknown categories handled. **Output:** `src/preprocessing.py`.
 - [ ] **T2.3 Design new features** — Owner: **DeepSeek Pro**. Depends: T1.4, T2.1. **Accept:** at least two justified features; tested calculations; only prediction-time information used. **Output:** `src/features.py`.
 - [ ] **T2.4 Build Pipeline and ColumnTransformer** — Owner: **DeepSeek Pro**. Depends: T2.2, T2.3. **Accept:** preprocessing and feature creation are reproducible within sklearn-compatible pipelines; fit/transform checks pass. **Output:** `src/preprocessing.py`.
