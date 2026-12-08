@@ -452,6 +452,50 @@ def test_model_card_records_the_required_facts(artifact, artifact_path):
         assert phrase in text, phrase
 
 
+def test_model_card_counts_the_availability_hypotheses_from_the_registries(
+    artifact, artifact_path
+):
+    """The card's disclosure count must come from code, not from prose.
+
+    ``src/features.py`` owns the T2.3 registries, so the number of hypotheses the
+    card discloses is derived from them. Pinning the two registry sizes here as
+    well means a change to either registry fails loudly rather than silently
+    leaving the card quoting a stale total.
+    """
+    from src.features import ADMITTED_FEATURES, REJECTED_FEATURES
+
+    expected = len(ADMITTED_FEATURES) + len(REJECTED_FEATURES)
+    assert expected == 8
+    assert predict_module.availability_hypotheses() == expected
+
+    text = model_card(artifact, artifact_path=artifact_path)
+    assert f"none of the {expected} availability hypotheses" in text
+    # Both places the count appears are derived, so neither can drift.
+    assert text.count(f"{expected} availability hypotheses") == 2
+    source = (PROJECT_ROOT / "src" / "predict.py").read_text(encoding="utf-8")
+    assert "0 of 8" not in source
+
+def test_readme_headline_quotes_the_report_values_without_rerounding():
+    """The README promises it re-rounds nothing; this holds it to that.
+
+    ``reports/final_evaluation.md`` is the source of the test metrics, and the
+    README states them at the same six decimals. A three-decimal restatement
+    would read more smoothly and would also be a second, silently different
+    rendering of the same measurement.
+    """
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    headline = readme.split("## Objective")[0]
+    for exact in (
+        "0.646417",
+        "0.599562–0.693685",
+        "0.843460",
+        "0.821216–0.864531",
+        "0.265436",
+    ):
+        assert exact in headline, exact
+    assert "PR-AUC 0.646 " not in headline
+    assert "ROC-AUC 0.843 " not in headline
+
 def test_write_model_card_is_byte_stable_and_rejects_a_wrong_suffix(
     artifact, artifact_path, tmp_path
 ):

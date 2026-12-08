@@ -4,13 +4,15 @@ An end-to-end churn-risk ranking model on the IBM Telco Customer Churn sample: 7
 features, a stratified train/validation/test split created **before** any target-related analysis, and
 one held-out test read at the end. The selected model — a logistic regression with balanced class
 weights (`C=0.01`) refit inside one `clean → features → preprocessor → model` pipeline — reaches **test
-PR-AUC 0.646 (95% CI 0.599–0.694)** against a no-skill floor of 0.265 (the test churn rate), and
-**ROC-AUC 0.843 (0.821–0.865)** on 1,409 rows it was scored on exactly once.
+PR-AUC 0.646417 (95% CI 0.599562–0.693685)** against a no-skill floor of 0.265436 (the test churn rate),
+and **ROC-AUC 0.843460 (0.821216–0.864531)** on 1,409 rows it was scored on exactly once. These are the
+six-decimal values from `reports/final_evaluation.md` reproduced verbatim: nothing on this page is
+re-rounded, so every figure can be searched for in its source report.
 
 That is the honest headline: a real ranking signal on one sample, measured once. It is **not** a churn
-forecast. The dataset is a cross-sectional snapshot with no dates, so no column is verified to be
-recorded before the churn event (0 of 8 availability hypotheses), and every number here is retrospective
-classification, not a prediction of future churn.
+forecast. The dataset is a cross-sectional snapshot with no dates, so none of the 8 availability
+hypotheses is verified — no column is shown to be recorded before the churn event — and every number here
+is retrospective classification, not a prediction of future churn.
 
 **Contents:** [Objective](#objective) · [Data and source](#data-and-source) · [Setup](#setup) ·
 [Pipeline and leakage protocol](#pipeline-and-leakage-protocol) · [Results](#results) · [Usage](#usage) ·
