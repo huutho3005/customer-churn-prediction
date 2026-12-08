@@ -38,7 +38,7 @@ Every compared model gets its own selected threshold (section 7), but exactly on
 1. the candidate pool is the **three T3.5 tuned pipelines** -- the configurations T3.5 already committed; the five T3.3 specifications and the dummy floor are reported for context, not as candidates;
 2. the pool is ranked by **validation PR-AUC**, which is threshold-free, so the ranking does not depend on the threshold being chosen here;
 3. the "within noise" band is **one fold standard deviation** of the best family's selected PR-AUC, read from the committed `reports/tuning_results.csv` (a training-CV spread, deliberately generous when applied to a validation difference);
-4. among the pool models inside that band, the **structurally simplest** family wins -- logistic regression (one linear function of the 45 preprocessed columns) < gradient boosting (100 shallow depth-2 trees) < random forest (300 depth-8 bagged trees).
+4. among the pool models inside that band, the **structurally simplest** family wins -- logistic regression (one linear function of the 47 preprocessed columns) < gradient boosting (100 shallow depth-2 trees) < random forest (300 depth-8 bagged trees).
 
 | pool model | validation PR-AUC | fold std (T3.5 selected row) | within band | parsimony rank |
 | --- | --- | --- | --- | --- |

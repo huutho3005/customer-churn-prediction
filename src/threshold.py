@@ -79,7 +79,7 @@ uses validation data only (never the test split) and re-tunes nothing:
 4. among the pool models whose validation PR-AUC is **within that band** of the
    best, take the **structurally simplest** family -- the documented parsimony
    order :data:`PARSIMONY_ORDER` is logistic regression (one linear function of
-   the 45 preprocessed columns) < gradient boosting (100 shallow depth-2 trees)
+   the 47 preprocessed columns) < gradient boosting (100 shallow depth-2 trees)
    < random forest (300 depth-8 bagged trees).
 
 The result is called the ``designated_candidate``, never the "final model":
@@ -1149,7 +1149,7 @@ def render_threshold_report(analysis: ThresholdAnalysis) -> str:
     )
     add(
         "4. among the pool models inside that band, the **structurally simplest** "
-        "family wins -- logistic regression (one linear function of the 45 "
+        "family wins -- logistic regression (one linear function of the 47 "
         "preprocessed columns) < gradient boosting (100 shallow depth-2 trees) < "
         "random forest (300 depth-8 bagged trees)."
     )

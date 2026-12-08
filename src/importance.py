@@ -16,7 +16,7 @@ question, and each is only meaningful for the model class it fits:
 
 1. **Signed coefficients of the linear model.** The designated candidate
    (``tuned_logistic_regression`` under T4.2's pre-specified rule) is a logistic
-   regression, i.e. one additive function of the 45 preprocessed columns. Its
+   regression, i.e. one additive function of the 47 preprocessed columns. Its
    coefficients are *exactly* the model: the predicted log-odds is a sum of
    ``coefficient_j * x_j``, so a coefficient is the model's own contribution, not
    an approximation of it. There is nothing to sample and nothing to refit. The
