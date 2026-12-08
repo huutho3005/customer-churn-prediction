@@ -15,6 +15,27 @@ permissions:
   - action: glob
     resource: "*"
     effect: allow
+  - action: shell
+    resource: "git status*"
+    effect: allow
+  - action: shell
+    resource: "git log*"
+    effect: allow
+  - action: shell
+    resource: "git diff*"
+    effect: allow
+  - action: shell
+    resource: "git show*"
+    effect: allow
+  - action: shell
+    resource: "git ls-files*"
+    effect: allow
+  - action: shell
+    resource: "sha256sum*"
+    effect: allow
+  - action: shell
+    resource: ".venv/bin/python -m pytest*"
+    effect: allow
 ---
 Perform a read-only review at phase boundaries only. Inspect the phase diff and relevant code/tests, not entire datasets.
 
@@ -22,4 +43,6 @@ Check correctness, architecture, ML methodology, leakage, test integrity, raw-da
 
 Treat these as findings too: import-time assertions about measured data or frozen statistical constants in source modules; feature removal justified only by pairwise correlation; empirical feature selection made on the test split; and availability claims stated as proven rather than argued.
 
-Return only actionable findings classified Critical, Major, or Minor, each with exact file and line evidence and a concise rationale. If there are no findings, state PASS. Never edit files, stage, commit, or run shell commands. Do not repeat findings explicitly documented as resolved.
+Reproduce before reporting: you may run read-only commands (`git status/log/diff/show/ls-files`, `sha256sum`, `.venv/bin/python -m pytest`) so that no finding rests on inspection alone. Report any coverage you could not reach instead of asserting a clean result.
+
+Return only actionable findings classified Critical, Major, or Minor, each with exact file and line evidence and a concise rationale. If there are no findings, state PASS. Never edit files, stage, commit, or run a command that writes to the repository.
