@@ -18,7 +18,10 @@ the two questions those tasks leave open:
    validation-derived threshold, with no further tuning. It reports the metrics
    pre-registered before that read, bootstrap percentile intervals, the four
    confusion counts, the capacity slice, the dummy floor and the inherited 0.5
-   cut, and writes ``reports/final_evaluation.md`` plus two figures.
+   cut, and writes ``reports/final_evaluation.md`` plus two figures. The no-skill
+   floor is *derived* from the test prevalence rather than scored, so the test
+   rows are passed to ``predict_proba`` exactly once and never re-scored for a
+   baseline.
 
 Protocol
 --------
@@ -30,7 +33,10 @@ Protocol
 * **One test read, one pass.** :func:`main` is the only function that calls a
   split loader; it materialises the three frames from the saved indices, fits the
   model on the training rows, scores the test rows once and writes the artifacts.
-  Every computing function takes explicit frames, so a test can call the
+  ``evaluate_test`` issues exactly one ``predict_proba`` call on the test
+  features -- the no-skill floor is derived analytically instead of scored, so
+  the split is never re-scored for a reference baseline. Every computing function
+  takes explicit frames, so a test can call the
   validation half with all loaders monkeypatched to raise, and the AST guard in
   ``tests/test_final_evaluation.py`` enforces that on the source.
 * **No leakage.** The model is fitted through
@@ -127,7 +133,6 @@ from src.evaluation import (  # noqa: E402
 from src.features import NEW_CUSTOMER_MAX_TENURE  # noqa: E402
 from src.modeling import (  # noqa: E402
     DECISION_THRESHOLD,
-    build_estimators,
 )
 from src.preprocessing import (  # noqa: E402
     build_model_pipeline,
@@ -840,7 +845,7 @@ def evaluate_test(
     if model not in specs:
         raise FinalEvaluationError(f"no specification was built for {model!r}")
 
-    features, target = training_features_and_target(train_frame)
+    features, _ = training_features_and_target(train_frame)
     test_features, test_target = training_features_and_target(test_frame)
     if len(test_features) == 0:
         raise FinalEvaluationError("the test frame is empty")
@@ -891,15 +896,15 @@ def evaluate_test(
         probabilities, labels, float(DECISION_THRESHOLD), beta=float(SELECTION_BETA)
     )
 
-    dummy_estimator = build_estimators()["dummy_prior"]
-    dummy_estimator.fit(features, target)
-    dummy_probabilities = np.asarray(
-        dummy_estimator.predict_proba(test_features)[:, 1], dtype="float64"
-    )
-    dummy = {
-        "pr_auc": float(average_precision_score(labels, dummy_probabilities)),
-        "roc_auc": float(roc_auc_score(labels, dummy_probabilities)),
-    }
+    # The no-skill floor is *derived*, not scored. A prior-only predictor emits one
+    # constant probability for every row; for a constant score the average
+    # precision equals the positive rate and the ROC-AUC is exactly 0.5. That
+    # identity is measured on the validation split in ``reports/metrics.md``, so
+    # deriving it here keeps the test split to a **single** ``predict_proba`` call
+    # instead of spending a second one on a baseline that cannot influence any
+    # choice. A test asserts this function calls ``predict_proba`` exactly once.
+    prevalence = float(labels.mean())
+    dummy = {"pr_auc": prevalence, "roc_auc": 0.5}
 
     counts = {
         "tn": int(operating["tn"]),
@@ -1527,9 +1532,12 @@ def render_report(
     )
     add("")
     add(
-        f"The dummy floor is the measured no-skill reference: its PR-AUC equals the "
-        f"test prevalence ({_fixed(test_prevalence)}) and its ROC-AUC is "
-        f"{_fixed(evaluation.dummy['roc_auc'])}. The model's PR-AUC is "
+        f"The dummy floor is the derived no-skill reference: a prior-only "
+        f"predictor emits one constant probability, so its PR-AUC is the test "
+        f"prevalence ({_fixed(test_prevalence)}) and its ROC-AUC is "
+        f"{_fixed(evaluation.dummy['roc_auc'])} by definition -- the identity is "
+        f"measured on the validation split in `reports/metrics.md` and derived "
+        f"here so the test rows are scored once, not twice. The model's PR-AUC is "
         f"{_fixed(evaluation.metrics['pr_auc'] - evaluation.dummy['pr_auc'])} above "
         "that floor, which is the only way a PR-AUC should be read."
     )

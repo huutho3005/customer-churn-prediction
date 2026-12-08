@@ -14,7 +14,8 @@ What is checked
    prevalence and confusion cells are re-derived with scikit-learn from the stored
    probabilities; PR-AUC, ROC-AUC, precision, recall, F1, F2 and accuracy match an
    independent computation to 1e-12; the dummy floor is the prevalence (PR-AUC) and
-   0.5 (ROC-AUC).
+   0.5 (ROC-AUC), derived from the labels rather than scored so that the test
+   features reach ``predict_proba`` exactly once.
 4. **Threshold provenance.** The reported threshold equals the F2-optimal cut on
    the *validation* probabilities and differs from the cut a search on the test
    rows would return, so the final evaluation is not test-tuned.
@@ -41,6 +42,7 @@ import hashlib
 import inspect
 import subprocess
 import sys
+import textwrap
 from types import SimpleNamespace
 
 import numpy as np
@@ -414,9 +416,31 @@ def test_test_metrics_match_an_independent_sklearn_computation(artifacts):
 def test_dummy_floor_is_the_prevalence_and_no_skill(artifacts):
     evaluation = artifacts.evaluation
     assert evaluation.dummy["pr_auc"] == pytest.approx(
-        evaluation.prevalence, abs=1e-9
+        evaluation.prevalence, abs=1e-12
     )
     assert evaluation.dummy["roc_auc"] == pytest.approx(0.5, abs=1e-12)
+
+def test_evaluate_test_scores_the_test_rows_exactly_once():
+    """The single-read guarantee is structural, not a wording choice.
+
+    A constant-score baseline has a known PR-AUC (the prevalence) and ROC-AUC
+    (0.5), so the no-skill floor is derived and the test features reach
+    ``predict_proba`` exactly once. Counting the calls in the source makes a
+    second scoring pass -- which would contradict the one-read claim -- fail
+    loudly instead of passing review unnoticed.
+    """
+    source = inspect.getsource(final_module.evaluate_test)
+    calls = [
+        node
+        for node in ast.walk(ast.parse(textwrap.dedent(source)))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "predict_proba"
+    ]
+    assert len(calls) == 1, (
+        f"evaluate_test makes {len(calls)} predict_proba calls; the test rows must "
+        "be scored exactly once"
+    )
 
 
 def test_inherited_half_threshold_row_is_the_shared_definition(artifacts):

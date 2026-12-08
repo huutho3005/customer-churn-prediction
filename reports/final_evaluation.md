@@ -125,7 +125,7 @@ A retention team that can work only the top 10% of rows ranked by predicted prob
 | `tuned_logistic_regression` at 0.368587 | 0.646417 | 0.843460 |
 | dummy prior (no-skill floor) | 0.265436 | 0.500000 |
 
-The dummy floor is the measured no-skill reference: its PR-AUC equals the test prevalence (0.265436) and its ROC-AUC is 0.500000. The model's PR-AUC is 0.380980 above that floor, which is the only way a PR-AUC should be read.
+The dummy floor is the derived no-skill reference: a prior-only predictor emits one constant probability, so its PR-AUC is the test prevalence (0.265436) and its ROC-AUC is 0.500000 by definition -- the identity is measured on the validation split in `reports/metrics.md` and derived here so the test rows are scored once, not twice. The model's PR-AUC is 0.380980 above that floor, which is the only way a PR-AUC should be read.
 
 | operating point | flagged | precision | recall | F1 | F2 |
 | --- | --- | --- | --- | --- | --- |
