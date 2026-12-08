@@ -5,9 +5,10 @@ features, a stratified train/validation/test split created **before** any target
 one held-out test read at the end. The selected model — a logistic regression with balanced class
 weights (`C=0.01`) refit inside one `clean → features → preprocessor → model` pipeline — reaches **test
 PR-AUC 0.646417 (95% CI 0.599562–0.693685)** against a no-skill floor of 0.265436 (the test churn rate),
-and **ROC-AUC 0.843460 (0.821216–0.864531)** on 1,409 rows it was scored on exactly once. These are the
-six-decimal values from `reports/final_evaluation.md` reproduced verbatim: nothing on this page is
-re-rounded, so every figure can be searched for in its source report.
+and **ROC-AUC 0.843460 (0.821216–0.864531)** on 1,409 rows it was scored on exactly once. Every figure on
+this page is quoted verbatim from a committed report — at the precision that report uses, never re-rounded
+— so any number here can be searched for in `reports/`; the only exception is the sample-row output in
+*Usage*, which is the printed output of the command shown beside it.
 
 That is the honest headline: a real ranking signal on one sample, measured once. It is **not** a churn
 forecast. The dataset is a cross-sectional snapshot with no dates, so none of the 8 availability
@@ -121,7 +122,7 @@ threshold. Source: `reports/final_evaluation.md` sections 3.1–3.4.
 | No-skill floor | PR-AUC 0.265436 (= test prevalence), ROC-AUC 0.500000 |
 
 The headline PR-AUC is **+0.380980 above the no-skill floor**, the only way a PR-AUC should be read. The
-model flags 749 of 1,409 test rows (0.5316) — a broad contact list, not a short one, because F2 prices a
+model flags 749 of 1,409 test rows (0.531583) — a broad contact list, not a short one, because F2 prices a
 missed churner above a wasted touch. Two qualifiers belong next to it:
 
 - **Validation 0.674360 → test 0.646417.** The validation column is the row set the threshold was chosen

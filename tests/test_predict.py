@@ -475,6 +475,36 @@ def test_model_card_counts_the_availability_hypotheses_from_the_registries(
     source = (PROJECT_ROOT / "src" / "predict.py").read_text(encoding="utf-8")
     assert "0 of 8" not in source
 
+def test_readme_figures_all_appear_verbatim_in_a_committed_report():
+    """The README promises every figure is quoted, not computed. Check the whole page.
+
+    An earlier version of this test checked only the headline, while the README
+    claimed the *page* re-rounded nothing -- and a rounded flagged share sat
+    further down. The guard is therefore a whole-file scan: every decimal figure
+    of three or more places must appear verbatim in a committed report.
+
+    The one documented exception is the sample-row output in *Usage*, which is the
+    printed output of the command shown beside it (``0.900473``) rather than a
+    reported measurement. The allowlist is exact, so a new exception has to be
+    argued for in a diff instead of slipping in.
+    """
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    reports = PROJECT_ROOT / "reports"
+    corpus = "\n".join(
+        path.read_text(encoding="utf-8")
+        for pattern in ("*.md", "*.csv")
+        for path in sorted(reports.glob(pattern))
+    )
+    figures = set(re.findall(r"\d+\.\d{2,}", readme))
+    assert len(figures) > 20, "the scan found too few figures to be meaningful"
+    exceptions = {"0.900473"}  # printed sample-row output, reproduced by the command
+    unbacked = sorted(figures - exceptions)
+    unbacked = [figure for figure in unbacked if figure not in corpus]
+    assert not unbacked, (
+        "README figures that appear in no committed report (quoted or re-rounded?): "
+        f"{unbacked}"
+    )
+
 def test_readme_headline_quotes_the_report_values_without_rerounding():
     """The README promises it re-rounds nothing; this holds it to that.
 
