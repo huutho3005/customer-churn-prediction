@@ -1,0 +1,40 @@
+NOTICE — scope of the MIT license
+=================================
+
+The MIT license in `LICENSE` applies ONLY to the original project code and
+documentation authored for this repository:
+
+  - src/            pipeline, cleaning, features, modelling, evaluation,
+                    thresholding, importance, final evaluation, prediction
+  - tests/          the test suite
+  - app.py          the Streamlit demo
+  - notebooks/      the author's analysis notebooks
+  - reports/        the author's written reports and generated result tables
+  - README.md, PLAN.md, AGENTS.md and the .opencode/ workflow configuration
+
+THE LICENSE DOES NOT COVER THIRD-PARTY DATASETS OR THIRD-PARTY SOFTWARE.
+
+1. Datasets
+-----------
+This repository does not redistribute any dataset. The model was developed on
+the IBM Telco Customer Churn sample dataset, which is NOT included here and is
+NOT licensed under the MIT license above. That dataset remains subject to its
+own terms, and no rights to it are granted, implied or transferred by this
+license. Anyone re-running this project must obtain the data independently and
+comply with the terms under which it is published. See
+`reports/data_source.md` for the provenance and licensing discussion recorded
+for this project.
+
+2. Third-party dependencies
+---------------------------
+Python, NumPy, pandas, Matplotlib, Seaborn, scikit-learn, Jupyter, Joblib,
+Streamlit and pytest are external projects distributed under their own
+licenses. Nothing in this repository grants any right to them, and their
+license terms continue to apply in full.
+
+3. Derived results
+------------------
+The figures, tables and metrics in `reports/` describe this particular dataset
+snapshot. They are the author's own written output and are covered by the MIT
+license above, but they carry no warranty and make no claim about any other
+population or any future period.

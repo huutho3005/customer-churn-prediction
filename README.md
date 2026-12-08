@@ -18,7 +18,7 @@ is retrospective classification, not a prediction of future churn.
 **Contents:** [Objective](#objective) · [Data and source](#data-and-source) · [Setup](#setup) ·
 [Pipeline and leakage protocol](#pipeline-and-leakage-protocol) · [Results](#results) · [Usage](#usage) ·
 [Reproducibility](#reproducibility) · [Project structure](#project-structure) ·
-[Limitations](#limitations) · [What I would do next](#what-i-would-do-next)
+[Limitations](#limitations) · [What I would do next](#what-i-would-do-next) · [License](#license)
 
 ## Objective
 
@@ -291,3 +291,14 @@ These are not fine print; they bound every claim in this README.
    than one assumed cost ratio.
 5. **Monitoring and a retraining trigger** (score drift, churn-rate drift, label delay) once there is a
    stream of rows rather than one snapshot.
+
+## License
+
+The original code and documentation in this repository are released under the **MIT License** — see
+[`LICENSE`](LICENSE) for the full text.
+
+That license covers only what was authored here. **It does not cover third-party datasets or
+third-party software**: the IBM Telco Customer Churn sample is not redistributed in this repository
+and is not MIT-licensed, and every dependency keeps its own terms. [`NOTICE`](NOTICE) states the
+scope precisely and records the data provenance. No rights to the dataset are granted or implied by
+this repository's license.
