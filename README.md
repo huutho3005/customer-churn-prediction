@@ -188,6 +188,19 @@ threshold:         0.368587
 reuses the training cleaning rules, so a text `TotalCharges`, a padded category or a stray `Churn` column
 cannot change the meaning of a row.
 
+### Interactive demo
+
+One customer per form, scored with the same pipeline and the same artifact threshold:
+
+```bash
+.venv/bin/streamlit run app.py
+```
+
+It shows the probability (as a percentage and on the 0–1 scale), the class with the threshold that
+produced it, the contact decision, and the three most important columns labelled as *associations*.
+A retrospective scoring demo on one cross-sectional snapshot: same limitation as the model card — not a
+forecast, and the app reads no test-split row.
+
 ## Reproducibility
 
 One command per committed artefact. The two cross-validation searches are the slow steps; the rest take

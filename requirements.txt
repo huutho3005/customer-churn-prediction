@@ -6,4 +6,5 @@ scikit-learn
 jupyter
 ipykernel
 joblib
+streamlit
 pytest
