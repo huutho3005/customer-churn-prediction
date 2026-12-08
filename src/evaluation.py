@@ -152,6 +152,12 @@ from src.preprocessing import (
     load_clean_train_frame,
     training_features_and_target,
 )
+from src.reporting import (
+    REPORT_DECIMALS,
+    fixed as _fixed,
+    md_cell as _md_cell,
+    md_table as _md_table,
+)
 from src.split import PROJECT_ROOT
 from src.tuning import (
     BASELINE_PARAMS,
@@ -294,9 +300,6 @@ DEFAULT_TUNING_PATH: Path = PROJECT_ROOT / "reports" / "tuning_results.csv"
 
 #: Figure rendering settings (a rendering rule, not a measurement).
 FIGURE_DPI: int = 150
-
-#: Decimals kept in the written report, so a re-run is byte-identical.
-REPORT_DECIMALS: int = 6
 
 #: The banner every figure carries, so no image can be read as a production claim.
 FIGURE_BANNER_TEMPLATE: str = "validation ({rows:,} rows) - retrospective, not a forecast"
@@ -1275,25 +1278,6 @@ def write_figures(
 # --------------------------------------------------------------------------- #
 # The written report
 # --------------------------------------------------------------------------- #
-
-
-def _fixed(value: object, decimals: int = REPORT_DECIMALS) -> str:
-    """Format a number with a fixed number of decimals (byte-stable output)."""
-    return f"{float(value):.{decimals}f}"
-
-
-def _md_cell(text: object) -> str:
-    """Escape a table cell: a literal ``|`` would end the markdown cell."""
-    return str(text).replace("|", "\\|").replace("\n", " ")
-
-
-def _md_table(headers: list[str], rows: list[list[str]]) -> str:
-    """Render a GitHub markdown table from pre-formatted cells."""
-    lines = ["| " + " | ".join(_md_cell(cell) for cell in headers) + " |"]
-    lines.append("| " + " | ".join("---" for _ in headers) + " |")
-    for row in rows:
-        lines.append("| " + " | ".join(_md_cell(cell) for cell in row) + " |")
-    return "\n".join(lines)
 
 
 def render_metrics_report(

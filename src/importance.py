@@ -180,6 +180,12 @@ from src.preprocessing import (
     training_features_and_target,
     transform_pipeline_features,
 )
+from src.reporting import (
+    REPORT_DECIMALS,
+    fixed as _fixed,
+    md_cell as _md_cell,
+    md_table as _md_table,
+)
 from src.split import PROJECT_ROOT
 from src.threshold import DESIGNATED_KEY, designate_candidate
 from src.tuning import FAMILIES, chosen_estimators, selected_parameters
@@ -282,9 +288,6 @@ DEFAULT_TABLE_PATH: Path = PROJECT_ROOT / "reports" / "feature_importance.csv"
 #: The committed T3.5 table the tuned hyperparameters are read from (evidence,
 #: not a constant: :func:`src.tuning.selected_parameters` validates it).
 DEFAULT_TUNING_PATH: Path = PROJECT_ROOT / "reports" / "tuning_results.csv"
-
-#: Decimals kept in the written report and CSV, so a re-run is byte-identical.
-REPORT_DECIMALS: int = 6
 
 # --------------------------------------------------------------------------- #
 # Structural import-time assertions (names, orders, prefix unambiguity)
@@ -926,25 +929,6 @@ def save_importance_table(
 # --------------------------------------------------------------------------- #
 # The written report
 # --------------------------------------------------------------------------- #
-
-
-def _fixed(value: object, decimals: int = REPORT_DECIMALS) -> str:
-    """Format a number with a fixed number of decimals (byte-stable output)."""
-    return f"{float(value):.{decimals}f}"
-
-
-def _md_cell(text: object) -> str:
-    """Escape a table cell: a literal ``|`` would end the markdown cell."""
-    return str(text).replace("|", "\\|").replace("\n", " ")
-
-
-def _md_table(headers: list[str], rows: list[list[str]]) -> str:
-    """Render a GitHub markdown table from pre-formatted cells."""
-    lines = ["| " + " | ".join(_md_cell(cell) for cell in headers) + " |"]
-    lines.append("| " + " | ".join("---" for _ in headers) + " |")
-    for row in rows:
-        lines.append("| " + " | ".join(_md_cell(cell) for cell in row) + " |")
-    return "\n".join(lines)
 
 
 def _top_rows(frame: pd.DataFrame) -> list[list[str]]:

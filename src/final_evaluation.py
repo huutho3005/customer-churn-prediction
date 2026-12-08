@@ -240,8 +240,9 @@ BOOTSTRAP_COLUMNS: tuple[str, ...] = ("metric", "estimate", "low", "high")
 DEFAULT_REPORT_PATH: Path = PROJECT_ROOT / "reports" / "final_evaluation.md"
 DEFAULT_FIGURES_DIR: Path = PROJECT_ROOT / "reports" / "figures"
 
-#: Decimals kept in the written report, so a re-run is byte-identical.
-REPORT_DECIMALS: int = 6
+#: Decimals kept in the written report come from the shared presentation module,
+#: so the formatting default and the prose that quotes it cannot drift apart.
+from src.reporting import REPORT_DECIMALS  # noqa: E402
 
 #: Figure rendering settings (a rendering rule, not a measurement).
 FIGURE_DPI: int = 150

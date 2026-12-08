@@ -119,6 +119,12 @@ from src.preprocessing import (
     load_clean_train_frame,
     training_features_and_target,
 )
+from src.reporting import (
+    REPORT_DECIMALS,
+    fixed as _fixed,
+    md_cell as _md_cell,
+    md_table as _md_table,
+)
 from src.split import PROJECT_ROOT
 from src.threshold import DEFAULT_TUNING_PATH, designate_candidate, select_threshold
 from src.tuning import build_estimator, selected_parameters
@@ -152,9 +158,6 @@ USAGE: str = (
     "  --sample  score the documented illustrative sample row and print the\n"
     "            churn probability and the contact decision\n"
 )
-
-#: Decimals used by the model card, so a re-render is byte-identical.
-REPORT_DECIMALS: int = 6
 
 #: Every key of the serialised artifact, in construction order.
 ARTIFACT_KEYS: tuple[str, ...] = (
@@ -262,25 +265,6 @@ class PredictionError(ValueError):
 # --------------------------------------------------------------------------- #
 # Small deterministic helpers
 # --------------------------------------------------------------------------- #
-
-
-def _fixed(value: object, decimals: int = REPORT_DECIMALS) -> str:
-    """Format a number with a fixed number of decimals (byte-stable output)."""
-    return f"{float(value):.{decimals}f}"
-
-
-def _md_cell(text: object) -> str:
-    """Escape a table cell: a literal ``|`` would end the markdown cell."""
-    return str(text).replace("|", "\\|").replace("\n", " ")
-
-
-def _md_table(headers: list[str], rows: list[list[str]]) -> str:
-    """Render a GitHub markdown table from pre-formatted cells."""
-    lines = ["| " + " | ".join(_md_cell(cell) for cell in headers) + " |"]
-    lines.append("| " + " | ".join("---" for _ in headers) + " |")
-    for row in rows:
-        lines.append("| " + " | ".join(_md_cell(cell) for cell in row) + " |")
-    return "\n".join(lines)
 
 
 def _fingerprint_digest(fingerprint: dict[str, object]) -> str:
