@@ -10,7 +10,8 @@ documentation authored for this repository:
   - app.py          the Streamlit demo
   - notebooks/      the author's analysis notebooks
   - reports/        the author's written reports and generated result tables
-  - README.md, PLAN.md, AGENTS.md and the .opencode/ workflow configuration
+  - README.md, PLAN.md, AGENTS.md, NOTICE and this repository's other
+                    documentation
 
 THE LICENSE DOES NOT COVER THIRD-PARTY DATASETS OR THIRD-PARTY SOFTWARE.
 

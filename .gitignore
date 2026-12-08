@@ -40,6 +40,10 @@ reports/figures/*
 .env.*
 !.env.example
 
+# Local OpenCode configuration (kept local, never published)
+/opencode.jsonc
+/.opencode/
+
 # OS / editor
 .DS_Store
 Thumbs.db

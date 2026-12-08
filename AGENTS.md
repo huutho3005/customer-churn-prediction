@@ -15,9 +15,9 @@
 - Run targeted tests after implementation; run the full suite only at phase boundaries or when a shared component changes significantly.
 - Update `PLAN.md` after each completed task except during setup-only work; autonomous commands update it only after task verification.
 - Stop after two unsuccessful debugging attempts.
-- Do not commit changes without the user's approval, except that `/auto-task`, `/auto-phase`, and `/auto-project` may make local commits for successfully verified autonomous tasks as described below. This exception never permits pushing, rewriting history, or including unrelated user changes.
-- Autonomous OpenCode workflow is configured in `opencode.jsonc`, `.opencode/agents/`, and `.opencode/commands/`. Use `/auto-task` for one task, `/auto-phase` for the current phase plus its review, `/auto-project` for all remaining required phases, and `/status` for read-only progress and recent commits. These commands are setup-only until explicitly invoked; do not start a PLAN task as part of configuration setup.
-- Roles route to the configured DeepSeek V4 Pro, DeepSeek V4.1 Flash, and Claude Opus 5.5 High model IDs. The senior reviewer is read-only; project-local permissions deny pushes, destructive cleanup/reset/history-rewrite commands, and require confirmation for commits outside the documented autonomous process. No global OpenCode/provider settings are changed.
+- Do not commit changes without the user's approval, except that an explicitly invoked autonomous workflow run may make local commits for successfully verified tasks as described below. This exception never permits pushing, rewriting history, or including unrelated user changes.
+- Agent tooling configuration is local to each checkout and is not versioned here. Autonomous workflows are setup-only until explicitly invoked; do not start a PLAN task as part of configuration setup.
+- Workflows may run one task at a time with review at phase boundaries, and status/progress reporting is read-only. Reviewers are read-only; permissions deny pushes and destructive cleanup/reset/history-rewrite commands, and require confirmation for commits outside the documented autonomous process. No global provider settings are changed.
 
 ## Fast development mode
 
