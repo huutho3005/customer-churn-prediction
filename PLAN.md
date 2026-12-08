@@ -95,3 +95,17 @@ Re-verified after the fixes: `reports/model_card.md` regenerates byte-identicall
 **Phase 5 review — final verdict `PASS (0 Critical, 0 Major, 0 Minor)`.** The third narrow round confirmed the last finding resolved and, importantly, checked the traceability claim **independently of the test that guards it**: it extracted 37 occurrences (23 distinct figures) of 3+ decimal places from `README.md` and traced every one verbatim to `reports/*.md` or `reports/*.csv`, with `0.900473` the only exception and the one the README itself names as printed command output. It also confirmed the new guard scans the whole file and that its exception set is exact (`{"0.900473"}`) rather than a wildcard, and that `a9ef24a` touched only `README.md`, `tests/test_predict.py` and `PLAN.md` with the data hashes intact. `tests/test_predict.py` → **29 passed**.
 
 **All five phase reviews are now closed** (Phase 1 manual PASS, Phases 2–3 `PASS`, Phase 4 `FAIL → fixed → PASS`, Phase 5 `FAIL → fixed → FAIL → fixed → PASS`). The two Phase 5 findings and the follow-up they spawned share one lesson, recorded here because it recurred: *a document must not claim more than the code or the data supports, and a claim about a whole file needs a check over the whole file.* Both were caught by reading generated output against its source rather than trusting the sentence describing it.
+
+## Project close-out
+
+**All 25 tasks complete; all five phase reviews closed.** Final verification at HEAD `a9ef24a` (the last code change; `e612aa9` afterwards touched only `PLAN.md`):
+
+- **Full suite: 557 passed** in the working tree (314 s) and **557 passed** from a clean `git archive HEAD` export with the two git-ignored inputs supplied separately (325 s).
+- **Every committed report regenerates byte-identically from that clean export** — all twelve `reports/*.md` and `reports/*.csv` files matched the committed bytes exactly, including the two slow CV reports. The model card came back at `87d99a24…`, the manifest at `e466fabd…` and the joblib at 11,813 bytes / `2e31f3fc…`, so the artifact is reproducible from the committed code alone.
+- **The prediction path works from the clean export**: `--sample` printed `threshold: 0.368587`, `churn_probability: 0.900473`, `churn_prediction: 1`.
+- **Raw data and split indices untouched throughout**: `88be4b93…61358a` and `e9f5e59d…4261ac`.
+- `models/*` remains untracked by the pre-existing `.gitignore` rule (verified with `git check-ignore`), which is the documented convention — the versioned evidence is `src/predict.py` plus `reports/model_card.md`.
+
+**What this project measured, stated once and honestly:** a tuned logistic regression on one 4,507-row training split reached **test PR-AUC 0.646417** (95% CI 0.599562–0.693685) and **ROC-AUC 0.843460** on 1,409 test rows scored exactly once, **+0.380980 above the no-skill floor**. Every choice that could inflate that number was made before the test split was read, the threshold was selected on validation with a pre-registered F2 objective, and the single test read is enforced structurally.
+
+**What it does not claim:** the dataset is a cross-sectional snapshot with no signup, snapshot or churn date, so **none of the 8 availability hypotheses can be verified** — no column is shown to be recorded before the churn event. The result is retrospective discrimination *within this sample*, carrying selection optimism that was not removed by nested CV, on one validation fold and one test read. It is **not a forecast of future churn**, not a causal analysis, and not a deployment.
